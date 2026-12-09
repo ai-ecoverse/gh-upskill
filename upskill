@@ -585,6 +585,13 @@ place_skill() {
   fi
   if [[ -d "$target" ]]; then
     if marker_valid "$target/$MARKER_FILE"; then
+      local was=skill
+      [[ "$(marker_get "$target/$MARKER_FILE" type)" != plugin ]] || was=plugin
+      if [[ "$was" != "$kind" ]]; then
+        log "${prefix}Skipped $kind: $name ($target holds an installed $was; remove it or install to another --dest)"
+        rm -f "$new_list"
+        return 1
+      fi
       _UPS_PLACE_MODE=updated
       _UPS_PLACE_MASK=$(folder_mask "$target") || _UPS_PLACE_MASK=""
       log "${prefix}Updating $kind in place: $name"
@@ -906,6 +913,7 @@ plugin_name() {
 discover_plugins() {
   local search_dir="$1" f parent root manifest strict r other nested
   local -a roots=() kept=()
+  kept=()
   if manifest=$(plugin_manifest "$search_dir"); then
     plugin_name "$manifest" 1 "${manifest#"$_UPS_SRC_ROOT"/}"
     printf '%s\t%s\t%s\n' "$_UPS_PLUGIN_NAME" "$search_dir" "$manifest"
@@ -921,29 +929,33 @@ discover_plugins() {
     roots+=("$root")
   done < <(find "$search_dir" \( -name .git -o -name node_modules \) -prune -o -type f -name plugin.json -print0 2>/dev/null)
   [[ ${#roots[@]} -gt 0 ]] || return 0
+  local -a v_names=() v_manifests=()
+  local i j
   for r in "${roots[@]}"; do
     nested=""
-    for other in "${roots[@]}"; do
-      if [[ "$r" == "$other"/* ]]; then nested=1; break; fi
-    done
-    [[ -z "$nested" ]] || continue
     for other in ${kept[@]+"${kept[@]}"}; do
       if [[ "$r" == "$other" ]]; then nested=1; break; fi
     done
     [[ -z "$nested" ]] || continue
+    manifest=$(plugin_manifest "$r") || continue
+    strict=""
+    [[ "$manifest" == "$r/plugin.json" ]] || strict=1
+    plugin_name "$manifest" "$strict" "${manifest#"$_UPS_SRC_ROOT"/}" || continue
     kept+=("$r")
+    v_names+=("$_UPS_PLUGIN_NAME")
+    v_manifests+=("$manifest")
   done
   local -a sorter=(cat)
   if command -v sort >/dev/null 2>&1; then sorter=(env LC_ALL=C sort); fi
   local listing names
   listing=$(mktemp "$_UPS_TMPDIR/plugins.XXXXXX")
-  for r in ${kept[@]+"${kept[@]}"}; do
-    manifest=$(plugin_manifest "$r") || continue
-    strict=""
-    [[ "$manifest" == "$r/plugin.json" ]] || strict=1
-    if plugin_name "$manifest" "$strict" "${manifest#"$_UPS_SRC_ROOT"/}"; then
-      printf '%s\t%s\t%s\n' "$_UPS_PLUGIN_NAME" "$r" "$manifest" >>"$listing"
-    fi
+  for ((i = 0; i < ${#kept[@]}; i++)); do
+    nested=""
+    for ((j = 0; j < ${#kept[@]}; j++)); do
+      if [[ "${kept[$i]}" == "${kept[$j]}"/* ]]; then nested=1; break; fi
+    done
+    [[ -z "$nested" ]] || continue
+    printf '%s\t%s\t%s\n' "${v_names[$i]}" "${kept[$i]}" "${v_manifests[$i]}" >>"$listing"
   done
   names=$(awk -F '\t' 'seen[$1]++ { print $1; exit }' "$listing")
   [[ -z "$names" ]] || die "Several plugins in the repository are named \"$names\"; select one with --path"
@@ -2740,6 +2752,20 @@ main() {
           die "Plugin not found: $pick (use --list to see available plugins)"
         fi
       done
+    fi
+    if [[ -n "$install_all" && -s "$tmpfile" ]]; then
+      local lname lpath ldesc clash dest_skills_dir_for_check=".agents/skills"
+      [[ -z "$global_install" ]] || dest_skills_dir_for_check="$HOME/.agents/skills"
+      [[ -z "$dest_path" ]] || dest_skills_dir_for_check="$dest_path"
+      while IFS='|' read -r lname lpath ldesc; do
+        clash="$(basename "$(dirname "$lpath")")"
+        for pline in "${plugin_lines[@]}"; do
+          if [[ "${pline%%$'\t'*}" == "$clash" && "${dest_skills_dir_for_check%/}" == "${dest_plugins_dir%/}" ]]; then
+            rm -f "$tmpfile"
+            die "Plugin \"$clash\" and the skill in ${lpath#"$search_dir"/} would both install to $dest_plugins_dir/$clash; install them separately with --plugin and --no-plugin --skill, to different --dest folders"
+          fi
+        done
+      done <"$tmpfile"
     fi
     log "Installing ${#plugin_lines[@]} plugin(s) to $dest_plugins_dir"
     local plugin_count=0 plugin_index=0 pprefix

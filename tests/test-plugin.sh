@@ -171,7 +171,8 @@ check() {
   local dir="$TMP/case-$((PASSED + ${#FAILED[@]}))" rc
   mkdir -p "$dir/home" "$dir/work"
   set +e
-  (cd "$dir/work" && export HOME="$dir/home" MODE="$mode" && set -e && "$@") > "$dir.log" 2>&1
+  HOME="$dir/home" MODE="$mode"
+  (cd "$dir/work" && set -e && "$@") > "$dir.log" 2>&1
   rc=$?
   set -e
   if [[ $rc -eq 0 ]] && ! grep -q '    FAIL:' "$dir.log"; then
@@ -293,7 +294,8 @@ t_multi() {
   has out.log "Beta plugin"
   has out.log "a1 (skills/a1/SKILL.md)"
   has out.log "beta-server  npx -y beta-mcp"
-  has out.log "Found 2 plugin(s)"
+  has out.log "Found 3 plugin(s)"
+  has out.log "(config/nested/plugin.json)"
   has out.log "Skills outside plugins"
   has out.log "(skills/loose/SKILL.md)"
   lacks out.log "tile-basic"
@@ -307,6 +309,7 @@ t_multi() {
   test -f D/beta/.claude-plugin/plugin.json || fail "beta missing"
   test -f D/beta/.mcp.json || fail "beta .mcp.json missing"
   test -f D/loose/SKILL.md || fail "skill outside the plugins missing"
+  test -f D/nested-ok/plugin.json || fail "valid plugin below a nameless plugin.json missing"
   for d in a1 b1 basic config tile-basic; do test ! -e "D/$d" || fail "D/$d installed"; done
   [[ "$(mj .path D/alpha)" == plugins/alpha ]] || fail "alpha path"
   [[ "$(mj .path D/beta)" == plugins/beta ]] || fail "beta path"
@@ -431,6 +434,26 @@ bad_repo() {
   mkrepo bad "$C1" "$TMP/bad-src"
 }
 
+t_collision() {
+  rm -rf "$FIX/clash" "$TMP/clash-src"
+  mkdir -p "$TMP/clash-src/plugins/tools/skills/t1" "$TMP/clash-src/skills/tools"
+  printf '{\n  "name": "tools"\n}\n' > "$TMP/clash-src/plugins/tools/plugin.json"
+  printf -- '---\nname: t1\ndescription: t1\n---\nt1\n' > "$TMP/clash-src/plugins/tools/skills/t1/SKILL.md"
+  printf -- '---\nname: tools\ndescription: loose tools\n---\nloose\n' > "$TMP/clash-src/skills/tools/SKILL.md"
+  mkrepo clash "$C1" "$TMP/clash-src"
+  if up test/clash --all --dest D > err.log 2>&1; then fail "plugin and skill with the same folder name were both accepted"; fi
+  has err.log 'would both install to D/tools'
+  test ! -e D || fail "the collision installed something"
+  up test/clash --all
+  test -f "$HOME/.agents/plugins/tools/plugin.json" || fail "plugin missing with separate destinations"
+  test -f .agents/skills/tools/SKILL.md || fail "skill missing with separate destinations"
+  up test/clash --plugin tools --dest E
+  up test/clash --no-plugin --skill tools --dest E 2> skip.log
+  has skip.log "holds an installed plugin"
+  test -f E/tools/plugin.json || fail "skill install overwrote the plugin"
+  [[ "$(mj .type E/tools)" == plugin ]] || fail "plugin marker replaced"
+}
+
 t_invalid_names() {
   local long name
   long=$(printf 'a%.0s' {1..65})
@@ -476,6 +499,7 @@ check "update writes vendor manifests, keeps other dotfiles" api t_update_vendor
 check "outdated, update, list, info in ~/.agents/plugins" zip t_default_location_update
 check "unmarked plugin folder: skip, or replace with --force" api t_unmarked_and_force
 check "invalid manifest names are refused" api t_invalid_names
+check "plugin and skill on the same destination folder are refused" api t_collision
 
 echo ""
 echo "$PASSED passed, ${#FAILED[@]} failed"
