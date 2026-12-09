@@ -1,0 +1,6 @@
+{
+  "beta-server": {
+    "command": "npx",
+    "args": ["-y", "beta-mcp"]
+  }
+}

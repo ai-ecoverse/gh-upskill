@@ -1,0 +1,12 @@
+{
+  "name": "fal-demo",
+  "version": "0.2.0",
+  "description": "Create media with fal from chat.",
+  "author": {
+    "name": "fal.ai",
+    "url": "https://fal.ai"
+  },
+  "license": "MIT",
+  "keywords": ["fal", "fal mcp"],
+  "logo": "assets/fal.png"
+}

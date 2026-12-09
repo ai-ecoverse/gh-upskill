@@ -8,11 +8,12 @@ VERSION="0.4.0"
 usage() {
   cat <<USAGE
 ${PROGRAM_NAME} ${VERSION}
-Install Agent Skills from GitHub, ClawHub, or Tessl registries.
+Install Agent Skills from GitHub, ClawHub, or Tessl registries, and Agent Plugins from GitHub.
 Implements the agentskills.io specification: https://agentskills.io
+and installs Agent Plugins (https://agent-plugins.org) as whole folders.
 
 Usage:
-  ${PROGRAM_NAME} [-i] [-g] <owner/repo[@branch]> [-b <branch>] [--path <subfolder>] [--dest-path <path>] [--list] [--skill <name>] [--all]
+  ${PROGRAM_NAME} [-i] [-g] <owner/repo[@branch]> [-b <branch>] [--path <subfolder>] [--dest-path <path>] [--list] [--skill <name>] [--plugin <name>] [--all] [--no-plugin]
   ${PROGRAM_NAME} list [--dest <path>]
   ${PROGRAM_NAME} info <name> [--dest <path>]
   ${PROGRAM_NAME} read <name>
@@ -24,11 +25,11 @@ Usage:
   ${PROGRAM_NAME} search <query>
 
 Subcommands:
-  list                          List locally installed/discovered skills and where they came from
-  info <name>                   Show details about a locally installed skill
+  list                          List locally installed/discovered skills and plugins and where they came from
+  info <name>                   Show details about a locally installed skill or plugin
   read <name>                   Print the SKILL.md content of a locally installed skill
-  outdated                      List installed skills whose source has newer commits for their path
-  update <name>... | --all      Update installed skills in place from the source in their .upskill marker
+  outdated                      List installed skills and plugins whose source has newer commits for their path
+  update <name>... | --all      Update installed skills and plugins in place from the source in their .upskill marker
   search <query>                Search ClawHub and Tessl skill registries
 
 Install sources:
@@ -46,7 +47,10 @@ Examples:
   ${PROGRAM_NAME} anthropics/skills@main --list              # Inline branch
   ${PROGRAM_NAME} -g anthropics/skills --skill pdf  # Install to ~/.agents/skills
   ${PROGRAM_NAME} anthropics/skills --dest-path .claude/skills  # Custom destination
-  ${PROGRAM_NAME} adobe/skills --path plugins/aem/edge-delivery-services --all  # Subfolder
+  ${PROGRAM_NAME} adobe/skills --path plugins/aem/edge-delivery-services --all  # Plugin in a subfolder
+  ${PROGRAM_NAME} adobe/skills --path plugins/aem/edge-delivery-services --no-plugin --all  # Only its skills
+  ${PROGRAM_NAME} adobe/skills --plugin adobe-analytics      # One plugin by manifest name
+  ${PROGRAM_NAME} fal-ai-community/fal-grok-plugin --list    # A plugin's skills and MCP servers
   ${PROGRAM_NAME} anthropics/skills --all --force     # Overwrite existing skills
   ${PROGRAM_NAME} clawhub:tavily-search                      # Install from ClawHub
   ${PROGRAM_NAME} https://clawhub.ai/user/my-skill           # Install from ClawHub URL
@@ -64,8 +68,10 @@ Options:
   -p, --path <subfolder>    Only discover skills under this subfolder
   --dest, --dest-path <path> Custom destination path for skills (overrides -g)
   --list                    List available skills without installing
-  --skill <name>            Install specific skill(s) (can be used multiple times)
-  --all                     Install all skills from SKILL.md files
+  --skill <name>            Install specific skill(s) (can be used multiple times); implies --no-plugin
+  --plugin <name>           Install specific plugin(s) by manifest name (can be used multiple times)
+  --all                     Install all plugins, and all skills outside them (all skills with --no-plugin)
+  --no-plugin               Ignore plugin manifests: install only SKILL.md folders, wherever they are
   --force                   Replace existing skill directories that have no .upskill marker
                             (for update: re-download even when up to date)
   -q, --quiet               Reduce output
@@ -76,6 +82,12 @@ Note: You can specify a branch inline with owner/repo@branch syntax.
       The -b flag takes precedence if both are specified.
       Skills are discovered by scanning for **/SKILL.md files per the agentskills.io spec.
       Your agent likely already supports this spec natively - this tool may not be needed.
+
+      A folder (the repository root, --path, or any folder below) with a plugin.json, or a
+      .claude-plugin/, .grok-plugin/ or .cursor-plugin/plugin.json, is an Agent Plugin. Plugins
+      are installed whole and unchanged to ~/.agents/plugins/<name> (or --dest/<name>), where
+      <name> is the manifest "name". Skills inside a plugin are part of it. upskill writes no
+      MCP client configuration and connects to no MCP server: loading a plugin is the client's job.
 
       In seven (Emscripten or SLICC_PAGE_LOOPBACK set), defaults to ~/.pi/agent/skills.
       --dest overrides this default.
@@ -253,7 +265,7 @@ api_file() {
 download_api_repository() {
   require_cmd jq
   _UPS_API_REPO="$1"
-  local ref="$2" sub_path="$4" encoded path mode
+  local ref="$2" sub_path="$4" plugins="${5:-}" encoded path mode
   _UPS_API_SRC="$3"
   _UPS_API_TREE="$(dirname "$_UPS_API_SRC")/tree.json"
   if [[ -z "$ref" ]]; then
@@ -273,10 +285,13 @@ download_api_repository() {
   done < <(jq -r '.tree[] | select(.type == "tree") | .path' "$_UPS_API_TREE")
   while IFS=$'\t' read -r path mode; do
     if [[ -z "$sub_path" || "$path" == "${sub_path%/}/"* ]]; then
-      [[ "$mode" != 120000 ]] || die "SKILL.md must be a regular file: $path"
+      if [[ "$mode" == 120000 ]]; then
+        [[ "$path" != SKILL.md && "$path" != */SKILL.md ]] || die "SKILL.md must be a regular file: $path"
+        continue
+      fi
       api_file "$path" "$mode"
     fi
-  done < <(jq -r '.tree[] | select(.type == "blob" and (.path == "SKILL.md" or (.path | endswith("/SKILL.md")))) | [.path, .mode] | @tsv' "$_UPS_API_TREE")
+  done < <(jq -r --arg plugins "$plugins" '.tree[] | select(.type == "blob" and ((.path | test("(^|/)SKILL\\.md$")) or ($plugins != "" and (.path | test("(^|/)(plugin|mcp|\\.mcp)\\.json$"))))) | [.path, .mode] | @tsv' "$_UPS_API_TREE")
 }
 
 download_api_skill() {
@@ -438,11 +453,15 @@ json_str() {
 write_marker() {
   # $1: skill dir, $2: kind, $3: source, $4: skill name, $5: ref, $6: path,
   # $7: sha, $8: release, $9: file listing the installed files
-  local dir="$1" kind="$2" source="$3" skill="$4" ref="$5" path="$6" sha="$7" release="$8" files="$9"
+  local dir="$1" kind="$2" source="$3" skill="$4" ref="$5" path="$6" sha="$7" release="$8" files="$9" type="${10:-}"
   local tmp="$dir/$MARKER_FILE.tmp" installed="" sep="" f
   installed=$(date -u +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null) || installed=""
   {
-    printf '{\n  "kind": %s,\n  "source": %s,\n  "skill": %s,\n' "$(json_str "$kind")" "$(json_str "$source")" "$(json_str "$skill")"
+    if [[ "$type" == plugin ]]; then
+      printf '{\n  "kind": %s,\n  "source": %s,\n  "type": "plugin",\n  "plugin": %s,\n' "$(json_str "$kind")" "$(json_str "$source")" "$(json_str "$skill")"
+    else
+      printf '{\n  "kind": %s,\n  "source": %s,\n  "skill": %s,\n' "$(json_str "$kind")" "$(json_str "$source")" "$(json_str "$skill")"
+    fi
     [[ -z "$ref" ]] || printf '  "ref": %s,\n' "$(json_str "$ref")"
     [[ "$kind" != github ]] || printf '  "path": %s,\n' "$(json_str "$path")"
     [[ -z "$sha" ]] || printf '  "sha": %s,\n' "$(json_str "$sha")"
@@ -464,6 +483,15 @@ write_marker() {
 
 has_dot_segment() {
   [[ "/$1" == */.* ]]
+}
+
+plugin_owned_path() {
+  local first="${1%%/*}"
+  [[ "$first" == .mcp.json || ( "$first" == .*-plugin && "$1" == */* ) ]]
+}
+
+kept_dotfile() {
+  has_dot_segment "$1" && ! { [[ -n "$2" ]] && plugin_owned_path "$1"; }
 }
 
 list_tree_files() {
@@ -542,27 +570,35 @@ place_skill() {
   # Sets _UPS_PLACED_FILES (file listing what was installed),
   # _UPS_PLACE_MODE (installed|updated) and _UPS_PLACE_MASK (the mask for
   # apply_skill_modes, empty when unknown). Returns 1 when skipped.
-  local src="$1" target="$2" force="$3" prefix="$4" name="$5" rel new_list
+  local src="$1" target="$2" force="$3" prefix="$4" name="$5" plugin="${6:-}" rel new_list kind=skill
+  [[ -z "$plugin" ]] || kind=plugin
   new_list=$(mktemp "$_UPS_TMPDIR/files.XXXXXX")
   list_tree_files "$src" >"$new_list"
   _UPS_PLACE_MODE=installed
   _UPS_PLACE_MASK=""
+  if [[ -e "$src/.git" ]]; then
+    local clean
+    clean=$(mktemp -d "$_UPS_TMPDIR/clean.XXXXXX")
+    copy_tree "$src" "$clean" || die "Could not stage $kind: $name"
+    rm -rf "${clean:?}/.git"
+    src="$clean"
+  fi
   if [[ -d "$target" ]]; then
     if marker_valid "$target/$MARKER_FILE"; then
       _UPS_PLACE_MODE=updated
       _UPS_PLACE_MASK=$(folder_mask "$target") || _UPS_PLACE_MASK=""
-      log "${prefix}Updating skill in place: $name"
+      log "${prefix}Updating $kind in place: $name"
       # Stage a copy so existing dotfiles (credentials, state) can be left out.
       local stage
       stage=$(mktemp -d "$_UPS_TMPDIR/stage.XXXXXX")
-      copy_tree "$src" "$stage" || die "Could not stage skill: $name"
+      copy_tree "$src" "$stage" || die "Could not stage $kind: $name"
       while IFS= read -r rel; do
-        if has_dot_segment "$rel" && [[ -e "$target/$rel" || -L "$target/$rel" ]]; then
+        if kept_dotfile "$rel" "$plugin" && [[ -e "$target/$rel" || -L "$target/$rel" ]]; then
           rm -f "$stage/$rel"
         fi
       done <"$new_list"
       while IFS= read -r rel; do
-        if grep -Fxq -- "$rel" "$new_list" || has_dot_segment "$rel" || ! safe_skill_path "$rel" "$target"; then
+        if grep -Fxq -- "$rel" "$new_list" || kept_dotfile "$rel" "$plugin" || ! safe_skill_path "$rel" "$target"; then
           continue
         fi
         if [[ -f "$target/$rel" || -L "$target/$rel" ]]; then
@@ -573,10 +609,10 @@ place_skill() {
       done < <(marker_files "$target/$MARKER_FILE")
       src="$stage"
     elif [[ -n "$force" ]]; then
-      log "${prefix}Overwriting existing skill: $name"
+      log "${prefix}Overwriting existing $kind: $name"
       rm -rf "${target:?}"
     else
-      log "${prefix}Skipped skill: $name (already exists; no $MARKER_FILE marker, use --force to replace)"
+      log "${prefix}Skipped $kind: $name (already exists; no $MARKER_FILE marker, use --force to replace)"
       rm -f "$new_list"
       return 1
     fi
@@ -585,7 +621,7 @@ place_skill() {
   if [[ "$_UPS_PLACE_MODE" == installed ]]; then
     _UPS_PLACE_MASK=$(folder_mask "$(dirname "$target")") || _UPS_PLACE_MASK=""
   fi
-  copy_tree "$src" "$target" || die "Could not copy skill: $name"
+  copy_tree "$src" "$target" || die "Could not copy $kind: $name"
   _UPS_PLACED_FILES="$new_list"
 }
 
@@ -709,6 +745,343 @@ copy_skill() {
   fi
 }
 
+json_flat() {
+  [[ -f "$1" && ! -L "$1" ]] || return 1
+  awk '
+{ buf = buf $0 "\n" }
+function ch() { return substr(buf, i, 1) }
+function ws() { while (i <= n && index(" \t\r\n", substr(buf, i, 1)) > 0) i++ }
+function str(   s, c, e) {
+  s = ""; i++
+  while (i <= n) {
+    c = substr(buf, i, 1)
+    if (c == "\\") {
+      e = substr(buf, i + 1, 1); i += 2
+      if (e == "n" || e == "t" || e == "r") s = s " "
+      else if (e == "u") { s = s "?"; i += 4 }
+      else if (e != "b" && e != "f") s = s e
+      continue
+    }
+    i++
+    if (c == "\"") return s
+    s = s c
+  }
+  bad = 1
+  return s
+}
+function lit(   s) {
+  s = ""
+  while (i <= n && index(",]} \t\r\n", substr(buf, i, 1)) == 0) { s = s substr(buf, i, 1); i++ }
+  if (s == "") bad = 1
+  return s
+}
+function join(p, k) { return p == "" ? k : p SEP k }
+function val(p,   c, k, idx) {
+  ws(); c = ch()
+  if (c == "\"") { v = str(); gsub(/[\t\n\r]/, " ", v); out = out p "\t" v "\n"; return }
+  if (c == "{") {
+    i++
+    while (i <= n && !bad) {
+      ws(); c = ch()
+      if (c == "}") { i++; return }
+      if (c == ",") { i++; continue }
+      if (c != "\"") { bad = 1; return }
+      k = str(); ws()
+      gsub(/[\t\n\r]/, " ", k); gsub(SEP, "_", k)
+      if (ch() != ":") { bad = 1; return }
+      i++
+      val(join(p, k))
+    }
+    bad = 1
+    return
+  }
+  if (c == "[") {
+    i++; idx = 0
+    while (i <= n && !bad) {
+      ws(); c = ch()
+      if (c == "]") { i++; return }
+      if (c == ",") { i++; continue }
+      val(join(p, idx)); idx++
+    }
+    bad = 1
+    return
+  }
+  v = lit()
+  out = out p "\t" v "\n"
+}
+END {
+  SEP = sprintf("%c", 28)
+  n = length(buf); i = 1; ws()
+  if (ch() != "{") exit 1
+  val("")
+  ws()
+  if (bad || i <= n) exit 1
+  printf "%s", out
+}' "$1" 2>/dev/null
+}
+
+mcp_servers() {
+  local flat
+  flat=$(json_flat "$1") || return 0
+  printf '%s\n' "$flat" | awk -F '\t' -v SEP="$(printf '\034')" '
+$0 != "" {
+  p = $1; v = substr($0, length(p) + 2)
+  c++; path[c] = p; value[c] = v
+  split(p, seg, SEP)
+  if (seg[1] == "mcpServers") wrapped = 1
+}
+END {
+  for (j = 1; j <= c; j++) {
+    m = split(path[j], seg, SEP)
+    if (wrapped) { if (seg[1] != "mcpServers" || m < 3) continue; name = seg[2]; field = seg[3]; deep = m - 3 }
+    else { if (m < 2 || seg[1] == "$schema") continue; name = seg[1]; field = seg[2]; deep = m - 2 }
+    if (!(name in seen)) { seen[name] = 1; order[++k] = name }
+    if (deep == 0 && field == "type") type[name] = value[j]
+    else if (deep == 0 && field == "url") url[name] = value[j]
+    else if (deep == 0 && field == "command") cmd[name] = value[j]
+    else if (deep == 1 && field == "args") args[name] = args[name] " " value[j]
+  }
+  for (j = 1; j <= k; j++) {
+    name = order[j]
+    if (name in url) d = url[name]
+    else if (name in cmd) d = cmd[name] args[name]
+    else d = "?"
+    if (name in type) d = d " (" type[name] ")"
+    print name "\t" d
+  }
+}'
+}
+
+valid_plugin_name() {
+  local n="$1" re='^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$'
+  [[ ${#n} -ge 1 && ${#n} -le 64 && "$n" =~ $re && "$n" != *--* && "$n" != *..* ]]
+}
+
+plugin_manifest() {
+  local d
+  if [[ -f "$1/plugin.json" && ! -L "$1/plugin.json" ]]; then
+    printf '%s' "$1/plugin.json"
+    return 0
+  fi
+  for d in .claude-plugin .grok-plugin .cursor-plugin; do
+    if [[ -f "$1/$d/plugin.json" && ! -L "$1/$d/plugin.json" && ! -L "$1/$d" ]]; then
+      printf '%s' "$1/$d/plugin.json"
+      return 0
+    fi
+  done
+  return 1
+}
+
+plugin_mcp_file() {
+  local f
+  local -a order=(mcp.json .mcp.json)
+  [[ "$2" == "$1/plugin.json" ]] || order=(.mcp.json mcp.json)
+  for f in "${order[@]}"; do
+    if [[ -f "$1/$f" && ! -L "$1/$f" ]]; then
+      printf '%s' "$1/$f"
+      return 0
+    fi
+  done
+  return 1
+}
+
+plugin_name() {
+  local manifest="$1" strict="$2" label="$3" name flat
+  _UPS_PLUGIN_NAME=""
+  if ! flat=$(json_flat "$manifest"); then
+    [[ -z "$strict" ]] || die "Invalid plugin manifest $label: not a JSON object. Use --no-plugin to install only its skills."
+    return 1
+  fi
+  if ! grep -q $'^name\t' <<<"$flat"; then
+    [[ -z "$strict" ]] || die "Invalid plugin manifest $label: it has no \"name\". Use --no-plugin to install only its skills."
+    return 1
+  fi
+  name=$(awk -F '\t' '$1 == "name" { print substr($0, 6); exit }' <<<"$flat")
+  if ! valid_plugin_name "$name"; then
+    die "Invalid plugin name \"${name//[[:cntrl:]]/?}\" in $label: a plugin name is 1-64 characters of a-z, 0-9, '-' and '.', starts and ends with a letter or digit, and has no '--' or '..' (Agent Plugins 5.5). Use --no-plugin to install only its skills."
+  fi
+  _UPS_PLUGIN_NAME="$name"
+}
+
+discover_plugins() {
+  local search_dir="$1" f parent root manifest strict r other nested
+  local -a roots=() kept=()
+  if manifest=$(plugin_manifest "$search_dir"); then
+    plugin_name "$manifest" 1 "${manifest#"$_UPS_SRC_ROOT"/}"
+    printf '%s\t%s\t%s\n' "$_UPS_PLUGIN_NAME" "$search_dir" "$manifest"
+    return 0
+  fi
+  while IFS= read -r -d '' f; do
+    parent="${f%/*}"
+    case "${parent##*/}" in
+      .claude-plugin|.grok-plugin|.cursor-plugin) root="${parent%/*}" ;;
+      .*-plugin) continue ;;
+      *) root="$parent" ;;
+    esac
+    roots+=("$root")
+  done < <(find "$search_dir" \( -name .git -o -name node_modules \) -prune -o -type f -name plugin.json -print0 2>/dev/null)
+  [[ ${#roots[@]} -gt 0 ]] || return 0
+  for r in "${roots[@]}"; do
+    nested=""
+    for other in "${roots[@]}"; do
+      if [[ "$r" == "$other"/* ]]; then nested=1; break; fi
+    done
+    [[ -z "$nested" ]] || continue
+    for other in ${kept[@]+"${kept[@]}"}; do
+      if [[ "$r" == "$other" ]]; then nested=1; break; fi
+    done
+    [[ -z "$nested" ]] || continue
+    kept+=("$r")
+  done
+  local -a sorter=(cat)
+  if command -v sort >/dev/null 2>&1; then sorter=(env LC_ALL=C sort); fi
+  local listing names
+  listing=$(mktemp "$_UPS_TMPDIR/plugins.XXXXXX")
+  for r in ${kept[@]+"${kept[@]}"}; do
+    manifest=$(plugin_manifest "$r") || continue
+    strict=""
+    [[ "$manifest" == "$r/plugin.json" ]] || strict=1
+    if plugin_name "$manifest" "$strict" "${manifest#"$_UPS_SRC_ROOT"/}"; then
+      printf '%s\t%s\t%s\n' "$_UPS_PLUGIN_NAME" "$r" "$manifest" >>"$listing"
+    fi
+  done
+  names=$(awk -F '\t' 'seen[$1]++ { print $1; exit }' "$listing")
+  [[ -z "$names" ]] || die "Several plugins in the repository are named \"$names\"; select one with --path"
+  "${sorter[@]}" <"$listing"
+  rm -f "$listing"
+}
+
+sorted_lines() {
+  if command -v sort >/dev/null 2>&1; then LC_ALL=C sort; else cat; fi
+}
+
+outside_plugins() {
+  local plugins="$1" name path description root inside
+  while IFS='|' read -r name path description; do
+    inside=""
+    while IFS=$'\t' read -r _ root _; do
+      if [[ "$path" == "$root"/* ]]; then inside=1; break; fi
+    done <"$plugins"
+    [[ -n "$inside" ]] || printf '%s|%s|%s\n' "$name" "$path" "$description"
+  done
+}
+
+describe_plugin() {
+  local name="$1" root="$2" manifest="$3" base="$4" body_only="${5:-}"
+  local bold='\033[1m' cyan='\033[36m' reset='\033[0m'
+  local description mcp sname spath sdesc server desc any
+  description=$(marker_get "$manifest" description)
+  if [[ -n "$body_only" ]]; then
+    [[ -z "$description" ]] || echo "Description: $description"
+  else
+    printf "${bold}%s${reset} ${cyan}(%s)${reset}\n" "$name" "${manifest#"$base"/}"
+    [[ -z "$description" ]] || echo "$description"
+  fi
+  any=""
+  while IFS='|' read -r sname spath sdesc; do
+    [[ -n "$any" ]] || echo "  Skills:"
+    any=1
+    printf '    %s (%s)\n' "$sname" "${spath#"$root"/}"
+  done < <(discover_skill_files "$root" | sorted_lines)
+  [[ -n "$any" ]] || echo "  Skills: none"
+  any=""
+  if mcp=$(plugin_mcp_file "$root" "$manifest"); then
+    while IFS=$'\t' read -r server desc; do
+      [[ -n "$server" ]] || continue
+      [[ -n "$any" ]] || printf '  MCP servers (%s):\n' "${mcp#"$root"/}"
+      any=1
+      printf '    %s  %s\n' "${server//[[:cntrl:]]/?}" "${desc//[[:cntrl:]]/?}"
+    done < <(mcp_servers "$mcp")
+  fi
+  [[ -n "$any" ]] || echo "  MCP servers: none"
+}
+
+list_plugins() {
+  local search_dir="$1" repo="$2" plugins="$3" loose="$4"
+  local count=0 name root manifest first=""
+  local bold='\033[1m' cyan='\033[36m' reset='\033[0m'
+  echo "Available plugins in repository:"
+  echo "================================"
+  echo ""
+  while IFS=$'\t' read -r name root manifest; do
+    count=$((count + 1))
+    [[ -n "$first" ]] || first="$name"
+    describe_plugin "$name" "$root" "$manifest" "$search_dir"
+    echo ""
+  done <"$plugins"
+  echo "Found $count plugin(s)"
+  if [[ -s "$loose" ]]; then
+    local sname spath sdesc lcount=0
+    echo ""
+    echo "Skills outside plugins:"
+    echo ""
+    while IFS='|' read -r sname spath sdesc; do
+      lcount=$((lcount + 1))
+      printf "${bold}%s${reset} ${cyan}(%s)${reset}\n" "$sname" "${spath#"$search_dir"/}"
+      [[ -z "$sdesc" ]] || echo "$sdesc"
+      echo ""
+    done <"$loose"
+    echo "Found $lcount skill(s) outside plugins"
+  fi
+  echo ""
+  echo "upskill copies plugin folders as they are; it writes no MCP client configuration and connects to no MCP server."
+  echo ""
+  echo "To install a plugin to ~/.agents/plugins/<name>:"
+  echo "  $PROGRAM_NAME $repo --plugin $first"
+  echo ""
+  if [[ -s "$loose" ]]; then
+    echo "To install every plugin and the skills outside them:"
+  else
+    echo "To install every plugin:"
+  fi
+  echo "  $PROGRAM_NAME $repo --all"
+  echo ""
+  echo "To install only skills (no plugin folders):"
+  echo "  $PROGRAM_NAME $repo --no-plugin --all"
+}
+
+copy_plugin() {
+  local root="$1" dest_dir="$2" force="${3:-}" prefix="${4:-}" name="$5" target
+  target="$dest_dir/$name"
+  if [[ -d "$target" && -z "$force" ]] && ! marker_valid "$target/$MARKER_FILE"; then
+    log "${prefix}Skipped plugin: $name (already exists; no $MARKER_FILE marker, use --force to replace)"
+    return 1
+  fi
+  if [[ -n "${_UPS_API_TREE:-}" ]]; then
+    download_api_skill "$root"
+  fi
+  [[ -d "$target" ]] || log "${prefix}Installing plugin: $name"
+  mkdir -p "$dest_dir"
+  place_skill "$root" "$target" "$force" "$prefix" "$name" plugin || return 1
+  local rel_path="${root#"$_UPS_SRC_ROOT"}"
+  rel_path="${rel_path#/}"
+  write_marker "$target" github "$_UPS_SRC_REPO" "$name" "${_UPS_SRC_REF:-}" "$rel_path" "${_UPS_SRC_SHA:-}" "" "$_UPS_PLACED_FILES" plugin
+  finish_skill "$target"
+  if [[ "$_UPS_PLACE_MODE" == updated ]]; then
+    log "${prefix}Updated plugin: $name${_UPS_SRC_SHA:+ (${_UPS_SRC_SHA:0:7})} → $target"
+  else
+    log "${prefix}Installed plugin: $name → $target"
+  fi
+}
+
+is_plugin_dir() {
+  local m="$1/$MARKER_FILE"
+  [[ -d "$1" ]] || return 1
+  if marker_valid "$m"; then
+    [[ "$(marker_get "$m" type)" == plugin ]]
+    return
+  fi
+  [[ ! -f "$1/SKILL.md" ]] && plugin_manifest "$1" >/dev/null
+}
+
+plugin_dir_entries() {
+  if [[ -n "${1:-}" ]]; then
+    printf '%s|%s\n' "${1%/}" "custom (${1%/})"
+    return 0
+  fi
+  printf '%s\n' "$HOME/.agents/plugins|personal (~/.agents/plugins)"
+}
+
 skill_dir_entries() {
   # Print "dir|label" for each local skill directory searched by list,
   # outdated and update. $1: custom dir (--dest), replaces the defaults.
@@ -768,9 +1141,14 @@ list_local_skills() {
     [[ -d "$dir" ]] || continue
 
     while IFS= read -r -d '' skill_file; do
-      local skill_dir skill_name name=""
+      local skill_dir skill_name name="" top
       skill_dir=$(dirname "$skill_file")
       skill_name=$(basename "$skill_dir")
+      top="${skill_file#"$dir"/}"
+      top="${top%%/*}"
+      if [[ "$skill_file" != "$dir/$top/SKILL.md" ]] && is_plugin_dir "$dir/$top"; then
+        continue
+      fi
 
       # Try to extract name from YAML frontmatter
       if head -n 1 "$skill_file" | grep -q "^---$"; then
@@ -793,6 +1171,44 @@ list_local_skills() {
       total=$((total + 1))
     done < <(find "$dir" -type f -name 'SKILL.md' -print0 2>/dev/null)
   done
+
+  local -a p_names=() p_sources=() p_origins=() p_paths=()
+  local p_total=0 d
+  while IFS= read -r entry; do
+    local pdir="${entry%%|*}"
+    [[ -d "$pdir" ]] || continue
+    for d in "$pdir"/*/; do
+      d="${d%/}"
+      is_plugin_dir "$d" || continue
+      p_names+=("$(basename "$d")")
+      p_sources+=("${entry#*|}")
+      p_origins+=("$(marker_label "$d")")
+      p_paths+=("$(display_dir "$d")")
+      p_total=$((p_total + 1))
+    done
+  done < <(plugin_dir_entries "$_UPS_ARG_DEST")
+
+  if [[ "$p_total" -gt 0 ]]; then
+    local pw1=4 pw2=6 pw3=4
+    for ((i = 0; i < p_total; i++)); do
+      [[ ${#p_names[$i]} -le $pw1 ]] || pw1=${#p_names[$i]}
+      [[ ${#p_sources[$i]} -le $pw2 ]] || pw2=${#p_sources[$i]}
+      [[ ${#p_origins[$i]} -le $pw3 ]] || pw3=${#p_origins[$i]}
+    done
+    echo "Installed plugins:"
+    echo ""
+    printf "  %-${pw1}s  %-${pw2}s  %-${pw3}s  %s\n" "NAME" "SOURCE" "FROM" "PATH"
+    for ((i = 0; i < p_total; i++)); do
+      printf "  %-${pw1}s  %-${pw2}s  %-${pw3}s  %s\n" "${p_names[$i]}" "${p_sources[$i]}" "${p_origins[$i]}" "${p_paths[$i]}"
+    done
+    echo ""
+    echo "Found $p_total plugin(s)"
+    [[ "$total" -eq 0 ]] || echo ""
+  fi
+
+  if [[ "$total" -eq 0 && "$p_total" -gt 0 ]]; then
+    return 0
+  fi
 
   if [[ "$total" -eq 0 ]]; then
     echo "No local skills found."
@@ -1080,15 +1496,23 @@ cmd_info() {
   if [[ -n "$_UPS_ARG_DEST" ]]; then
     skill_path="${_UPS_ARG_DEST%/}/$name/SKILL.md"
     source_label="custom (${_UPS_ARG_DEST%/})"
+    if [[ ! -f "$skill_path" && "$name" != */* ]] && is_plugin_dir "${_UPS_ARG_DEST%/}/$name"; then
+      plugin_info "${_UPS_ARG_DEST%/}/$name" "$source_label"
+      return 0
+    fi
     [[ -f "$skill_path" ]] || {
       printf '%s: skill "%s" not found in %s\n' "$PROGRAM_NAME" "$name" "$_UPS_ARG_DEST" >&2
       exit 1
     }
   else
-    skill_path=$(find_skill "$name") || {
+    if ! skill_path=$(find_skill "$name"); then
+      if [[ "$name" != */* ]] && is_plugin_dir "$HOME/.agents/plugins/$name"; then
+        plugin_info "$HOME/.agents/plugins/$name" "personal (~/.agents/plugins)"
+        return 0
+      fi
       printf '%s: skill "%s" not found\n' "$PROGRAM_NAME" "$name" >&2
       exit 1
-    }
+    fi
     source_label=$(skill_source_label "$skill_path")
   fi
 
@@ -1104,7 +1528,36 @@ cmd_info() {
   if [[ -n "${description:-}" ]]; then
     echo "Description: ${description}"
   fi
-  local marker="$skill_dir/$MARKER_FILE"
+  marker_info "$skill_dir"
+  echo ""
+  echo "Contents:"
+  ls -1 "$skill_dir"
+}
+
+plugin_info() {
+  local dir="$1" source_label="$2" manifest display_name
+  manifest=$(plugin_manifest "$dir") || manifest=""
+  [[ -z "$manifest" ]] || display_name=$(marker_get "$manifest" displayName)
+  echo "Plugin: $(basename "$dir")${display_name:+ ($display_name)}"
+  echo "Path: $dir"
+  echo "Source: $source_label"
+  if [[ -n "$manifest" ]]; then
+    echo "Manifest: ${manifest#"$dir"/}"
+    describe_plugin "$(basename "$dir")" "$dir" "$manifest" "$dir" 1
+  else
+    echo "Manifest: missing"
+  fi
+  marker_info "$dir"
+  echo ""
+  echo "Contents:"
+  local f
+  for f in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    if [[ ( -e "$f" || -L "$f" ) && "${f##*/}" != "$MARKER_FILE" ]]; then printf '%s\n' "${f##*/}"; fi
+  done
+}
+
+marker_info() {
+  local marker="$1/$MARKER_FILE"
   if marker_valid "$marker"; then
     local kind m_source m_path m_ref m_sha m_release m_installed
     kind=$(marker_get "$marker" kind)
@@ -1123,9 +1576,6 @@ cmd_info() {
   else
     echo "Installed from: unknown (no $MARKER_FILE marker)"
   fi
-  echo ""
-  echo "Contents:"
-  ls -1 "$skill_dir"
 }
 
 cmd_read() {
@@ -1612,14 +2062,14 @@ fetch_github_source() {
   # Sets _UPS_SRC_REPO, _UPS_SRC_ROOT and _UPS_SRC_SHA (the resolved commit,
   # empty only when it cannot be determined).
   _UPS_SRC_REPO="$1"
-  local branch="$2" sub_path="$3" work="$4" zip_ok=""
+  local branch="$2" sub_path="$3" work="$4" plugins="${5:-}" zip_ok=""
   _UPS_SRC_ROOT="$work/src"
   _UPS_SRC_SHA=""
   _UPS_API_TREE=""
   mkdir -p "$work"
 
   if use_api_download; then
-    download_api_repository "$_UPS_SRC_REPO" "$branch" "$_UPS_SRC_ROOT" "$sub_path"
+    download_api_repository "$_UPS_SRC_REPO" "$branch" "$_UPS_SRC_ROOT" "$sub_path" "$plugins"
     _UPS_SRC_SHA="$_UPS_API_SHA"
     zip_ok=1
   elif [[ -n "$branch" ]]; then
@@ -1777,7 +2227,12 @@ marked_skill_dirs() {
       d="${d%/}"
       if marker_valid "$d/$MARKER_FILE"; then printf '%s\n' "$d"; fi
     done
-  done < <(skill_dir_entries "${1:-}")
+  done < <(install_dir_entries "${1:-}")
+}
+
+install_dir_entries() {
+  skill_dir_entries "${1:-}"
+  [[ -n "${1:-}" ]] || plugin_dir_entries
 }
 
 marker_files_present() {
@@ -1853,10 +2308,11 @@ update_one() {
   # $1: skill dir with a marker, $2: force, $3: index (unique work dir)
   # Exit status: 0 updated, 10 already current, other: failed.
   local dir="$1" force="$2" idx="$3"
-  local m="$dir/$MARKER_FILE" name dest kind source ref path sha status
+  local m="$dir/$MARKER_FILE" name dest kind source ref path sha status type
   name=$(basename "$dir")
   dest=$(dirname "$dir")
   kind=$(marker_get "$m" kind)
+  type=$(marker_get "$m" type)
   source=$(marker_get "$m" source)
   ref=$(marker_get "$m" ref)
   path=$(marker_get "$m" path)
@@ -1875,6 +2331,7 @@ update_one() {
     fi
   fi
 
+  [[ "$type" != plugin || "$kind" == github ]] || die "$name: unsupported plugin source kind '$kind'"
   if [[ "$kind" == clawhub ]]; then
     local owner="" slug="$source"
     if [[ "$source" == */* ]]; then owner="${source%%/*}"; slug="${source##*/}"; fi
@@ -1901,8 +2358,18 @@ update_one() {
     _UPS_SRC_REPO="$source" _UPS_SRC_ROOT="$work/src" _UPS_API_TREE=""
     _UPS_SRC_SHA=$(cat "$work/sha")
   else
-    fetch_github_source "$source" "$ref" "$path" "$work"
+    fetch_github_source "$source" "$ref" "$path" "$work" "$([[ "$type" != plugin ]] || printf 1)"
     printf '%s' "$_UPS_SRC_SHA" >"$work/sha"
+  fi
+
+  _UPS_SRC_REF="$ref"
+  if [[ "$type" == plugin ]]; then
+    local plugin_root="$_UPS_SRC_ROOT${path:+/$path}" manifest
+    manifest=$(plugin_manifest "$plugin_root") || die "$name: no plugin manifest at $source${path:+/$path}; the plugin may have moved or been removed upstream"
+    plugin_name "$manifest" 1 "$source${path:+/$path}/${manifest#"$plugin_root"/}"
+    [[ "$_UPS_PLUGIN_NAME" == "$name" ]] || die "$name: the plugin at $source${path:+/$path} is now named $_UPS_PLUGIN_NAME; install it again"
+    copy_plugin "$plugin_root" "$dest" "" "" "$name" || die "$name: update failed"
+    return 0
   fi
 
   local skill_dir="$_UPS_SRC_ROOT${path:+/$path}"
@@ -1949,9 +2416,9 @@ cmd_update() {
             "$(display_dir "$dir")" "$MARKER_FILE" "$PROGRAM_NAME" >&2
           failed=$((failed + 1))
         fi
-      done < <(skill_dir_entries "$_UPS_ARG_DEST")
+      done < <(install_dir_entries "$_UPS_ARG_DEST")
       if [[ -z "$found" ]]; then
-        printf 'Error: skill "%s" is not installed%s\n' "$name" "${_UPS_ARG_DEST:+ in $_UPS_ARG_DEST}" >&2
+        printf 'Error: "%s" is not installed%s\n' "$name" "${_UPS_ARG_DEST:+ in $_UPS_ARG_DEST}" >&2
         failed=$((failed + 1))
       fi
     done
@@ -2024,7 +2491,9 @@ main() {
   local clawhub_slug=""
   local clawhub_owner=""
   local tessl_name=""
+  local no_plugin=""
   local -a selected_skills=()
+  local -a selected_plugins=()
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -2040,6 +2509,10 @@ main() {
       --all) install_all=1; shift ;;
       --force) force=1; shift ;;
       --skill) selected_skills+=("$2"); shift 2 ;;
+      --plugin)
+        [[ -n "${2:-}" ]] || die "--plugin requires a plugin name"
+        selected_plugins+=("$2"); shift 2 ;;
+      --no-plugin) no_plugin=1; shift ;;
       -*) die "Unknown option: $1" ;;
       *)
         if [[ "$1" == https://clawhub.ai/* ]]; then
@@ -2096,11 +2569,19 @@ main() {
   if [[ -n "$install_all" && ${#selected_skills[@]} -gt 0 ]]; then
     die "--all and --skill are mutually exclusive"
   fi
+  if [[ ${#selected_plugins[@]} -gt 0 ]]; then
+    [[ -z "$no_plugin" ]] || die "--plugin and --no-plugin are mutually exclusive"
+    [[ ${#selected_skills[@]} -eq 0 ]] || die "--plugin and --skill are mutually exclusive"
+    [[ -z "$install_all" ]] || die "--plugin and --all are mutually exclusive"
+    [[ -z "$list_only" ]] || die "--plugin and --list are mutually exclusive"
+  fi
+  [[ ${#selected_skills[@]} -eq 0 ]] || no_plugin=1
 
   require_cmd awk
   require_cmd sed
   require_cmd curl
 
+  local user_dest="$dest_path"
   if [[ -z "$dest_path" ]] && { [[ -n "${SLICC_PAGE_LOOPBACK:-}" ]] || [[ "$(uname -s 2>/dev/null)" == Emscripten ]]; }; then
     dest_path="$HOME/.pi/agent/skills"
   fi
@@ -2130,6 +2611,7 @@ main() {
       sub_path="$_TESSL_PATH"
     fi
     install_all=1
+    no_plugin=1
     log "Installing Tessl skill '$tessl_name' from GitHub: $repo (path: ${sub_path:-<root>})"
   fi
 
@@ -2137,7 +2619,9 @@ main() {
   log "Created temp dir: $_UPS_TMPDIR"
 
   _UPS_SRC_REF="$branch"
-  fetch_github_source "$repo" "$branch" "$sub_path" "$_UPS_TMPDIR/fetch"
+  local want_plugins=1
+  [[ -z "$no_plugin" ]] || want_plugins=""
+  fetch_github_source "$repo" "$branch" "$sub_path" "$_UPS_TMPDIR/fetch" "$want_plugins"
   local clone_dir="$_UPS_SRC_ROOT"
 
   # Determine search root (optionally restricted to a subfolder)
@@ -2179,47 +2663,120 @@ main() {
     log "Restricting skill discovery to: $sub_path"
   fi
 
+  local plugins_file=""
+  if [[ -n "$want_plugins" ]]; then
+    log "Scanning for plugin manifests..."
+    plugins_file=$(mktemp "$_UPS_TMPDIR/found.XXXXXX")
+    discover_plugins "$search_dir" >"$plugins_file"
+    if [[ -s "$plugins_file" ]]; then
+      log "Found $(wc -l <"$plugins_file" | tr -d ' ') plugin(s)"
+    else
+      plugins_file=""
+    fi
+  fi
+  if [[ -z "$plugins_file" && ${#selected_plugins[@]} -gt 0 ]]; then
+    die "No plugins found in repository (no plugin.json, .claude-plugin/plugin.json, .grok-plugin/plugin.json or .cursor-plugin/plugin.json)"
+  fi
+
   # Scan for all SKILL.md files (per agentskills.io spec)
   log "Scanning for SKILL.md files..."
   local tmpfile
   tmpfile=$(mktemp)
-  discover_skill_files "$search_dir" >"$tmpfile"
+  if [[ -n "$plugins_file" ]]; then
+    discover_skill_files "$search_dir" | outside_plugins "$plugins_file" >"$tmpfile"
+  else
+    discover_skill_files "$search_dir" >"$tmpfile"
+  fi
 
-  if [[ ! -s "$tmpfile" ]]; then
+  if [[ ! -s "$tmpfile" && -z "$plugins_file" ]]; then
     rm -f "$tmpfile"
     die "No skills found in repository (no SKILL.md files)"
   fi
 
   local total_count
   total_count=$(wc -l <"$tmpfile" | tr -d ' ')
-  log "Found $total_count skill(s)"
+  if [[ -n "$plugins_file" ]]; then
+    log "Found $total_count skill(s) outside plugins"
+  else
+    log "Found $total_count skill(s)"
+  fi
 
   # Handle --list flag
   if [[ -n "$list_only" ]]; then
-    list_skills "$search_dir" "$repo"
+    if [[ -n "$plugins_file" ]]; then
+      list_plugins "$search_dir" "$repo" "$plugins_file" "$tmpfile"
+    else
+      list_skills "$search_dir" "$repo"
+    fi
     rm -f "$tmpfile"
     exit 0
+  fi
+
+  local skip_skills=""
+  if [[ -n "$plugins_file" ]]; then
+    if [[ -z "$install_all" && ${#selected_plugins[@]} -eq 0 ]]; then
+      list_plugins "$search_dir" "$repo" "$plugins_file" "$tmpfile"
+      echo ""
+      rm -f "$tmpfile"
+      die "Please specify which plugins to install using --plugin or --all, or only skills with --no-plugin"
+    fi
+    local dest_plugins_dir="${user_dest:-$HOME/.agents/plugins}"
+    local -a plugin_lines=()
+    local pline pname proot pick found_plugin
+    if [[ -n "$install_all" ]]; then
+      while IFS= read -r pline; do plugin_lines+=("$pline"); done <"$plugins_file"
+    else
+      for pick in "${selected_plugins[@]}"; do
+        found_plugin=""
+        while IFS= read -r pline; do
+          if [[ "${pline%%$'\t'*}" == "$pick" ]]; then
+            plugin_lines+=("$pline")
+            found_plugin=1
+            break
+          fi
+        done <"$plugins_file"
+        if [[ -z "$found_plugin" ]]; then
+          rm -f "$tmpfile"
+          die "Plugin not found: $pick (use --list to see available plugins)"
+        fi
+      done
+    fi
+    log "Installing ${#plugin_lines[@]} plugin(s) to $dest_plugins_dir"
+    local plugin_count=0 plugin_index=0 pprefix
+    for pline in "${plugin_lines[@]}"; do
+      plugin_index=$((plugin_index + 1))
+      pprefix=""
+      [[ ${#plugin_lines[@]} -le 1 ]] || pprefix="[${plugin_index}/${#plugin_lines[@]}] "
+      IFS=$'\t' read -r pname proot _ <<<"$pline"
+      if copy_plugin "$proot" "$dest_plugins_dir" "$force" "$pprefix" "$pname"; then
+        plugin_count=$((plugin_count + 1))
+      fi
+    done
+    log "Installed $plugin_count plugin(s)"
+    [[ -n "$install_all" && -s "$tmpfile" ]] || skip_skills=1
   fi
 
   # Determine destination: --dest-path > --global > default (.agents/skills)
   local dest_skills_dir
   if [[ -n "$dest_path" ]]; then
     dest_skills_dir="$dest_path"
-    log "Installing skills to custom path: $dest_skills_dir"
+    [[ -n "$skip_skills" ]] || log "Installing skills to custom path: $dest_skills_dir"
   elif [[ -n "$global_install" ]]; then
     dest_skills_dir="$HOME/.agents/skills"
-    log "Installing skills globally to $dest_skills_dir"
+    [[ -n "$skip_skills" ]] || log "Installing skills globally to $dest_skills_dir"
   else
     dest_skills_dir=".agents/skills"
   fi
-  mkdir -p "$dest_skills_dir"
+  [[ -n "$skip_skills" ]] || mkdir -p "$dest_skills_dir"
 
   # Install skills
   local skill_count=0
   local batch_index=0
   local -a installed_skill_names=()
 
-  if [[ -n "$install_all" ]]; then
+  if [[ -n "$skip_skills" ]]; then
+    :
+  elif [[ -n "$install_all" ]]; then
     log "Installing all $total_count skills..."
     local batch_total="$total_count"
     while IFS='|' read -r name path description; do
@@ -2267,10 +2824,10 @@ main() {
   fi
 
   rm -f "$tmpfile"
-  log "Installed $skill_count skill(s)"
+  [[ -n "$skip_skills" ]] || log "Installed $skill_count skill(s)"
 
   # Auto-detect Claude Code and dual-install (only when --dest-path is NOT used)
-  if [[ -z "$dest_path" ]]; then
+  if [[ -z "$dest_path" && -z "$skip_skills" ]]; then
     local claude_dest=""
     if [[ -n "$global_install" ]]; then
       # Global: check for ~/.claude/
@@ -2304,7 +2861,7 @@ main() {
   fi
 
   # Optionally add skills directory to .gitignore
-  if [[ -n "$add_to_gitignore" && -z "$global_install" ]]; then
+  if [[ -n "$add_to_gitignore" && -z "$global_install" ]] && [[ -z "$skip_skills" || -n "$user_dest" ]]; then
     local gitignore_entry="${dest_skills_dir%/}/"
     if [[ "$gitignore_entry" != /* ]]; then
       if ! grep -qxF "$gitignore_entry" .gitignore 2>/dev/null; then

@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "fal": {
+      "url": "https://mcp.fal.example.test/mcp-relay"
+    }
+  }
+}
