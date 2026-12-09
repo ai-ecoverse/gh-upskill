@@ -280,9 +280,15 @@ download_api_repository() {
   jq -e '.truncated == false and (.tree | type == "array")' "$_UPS_API_TREE" >/dev/null || die "GitHub tree is truncated or invalid; narrow the repository or use the ZIP/clone path."
   jq -e 'all(.tree[]; (.path | test("(^/|(^|/)\\.\\.?(/|$)|[\u0000-\u001f|])") | not))' "$_UPS_API_TREE" >/dev/null || die "Unsafe path in GitHub tree."
   mkdir -p "$_UPS_API_SRC"
+  local -a dirs=()
   while IFS= read -r path; do
-    mkdir -p "$_UPS_API_SRC/$path"
+    dirs+=("$_UPS_API_SRC/$path")
+    if [[ ${#dirs[@]} -ge 256 ]]; then
+      mkdir -p "${dirs[@]}"
+      dirs=()
+    fi
   done < <(jq -r '.tree[] | select(.type == "tree") | .path' "$_UPS_API_TREE")
+  [[ ${#dirs[@]} -eq 0 ]] || mkdir -p "${dirs[@]}"
   while IFS=$'\t' read -r path mode; do
     if [[ -z "$sub_path" || "$path" == "${sub_path%/}/"* ]]; then
       if [[ "$mode" == 120000 ]]; then
