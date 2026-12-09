@@ -299,6 +299,7 @@ t_multi() {
   has out.log "Skills outside plugins"
   has out.log "(skills/loose/SKILL.md)"
   lacks out.log "tile-basic"
+  lacks out.log "Internal Tool"
   if up test/multi --dest D > none.log 2>&1; then fail "no selection should fail"; fi
   has none.log "Please specify which plugins to install using --plugin or --all"
   has none.log "alpha"
@@ -310,6 +311,7 @@ t_multi() {
   test -f D/beta/.mcp.json || fail "beta .mcp.json missing"
   test -f D/loose/SKILL.md || fail "skill outside the plugins missing"
   test -f D/nested-ok/plugin.json || fail "valid plugin below a nameless plugin.json missing"
+  test -f D/alpha/internal/plugin.json || fail "manifest inside a plugin not kept"
   for d in a1 b1 basic config tile-basic; do test ! -e "D/$d" || fail "D/$d installed"; done
   [[ "$(mj .path D/alpha)" == plugins/alpha ]] || fail "alpha path"
   [[ "$(mj .path D/beta)" == plugins/beta ]] || fail "beta path"
@@ -321,6 +323,9 @@ t_multi_select() {
   test -d D/beta || fail "beta missing"
   test ! -e D/alpha || fail "alpha installed"
   test ! -e D/loose || fail "--plugin installed a loose skill"
+  up test/multi --plugin alpha --dest A > alpha.log 2>&1
+  lacks alpha.log "Invalid plugin name"
+  test -f A/alpha/internal/plugin.json || fail "--plugin alpha: inner manifest not installed"
   up test/multi --plugin alpha --plugin beta --dest E
   test -d E/alpha || fail "repeated --plugin: alpha missing"
   test -d E/beta || fail "repeated --plugin: beta missing"
@@ -478,6 +483,14 @@ t_invalid_names() {
   bad_repo plugin.json 'not json'
   if up test/bad --all --dest D > err.log 2>&1; then fail "manifest that is not JSON was accepted"; fi
   has err.log "not a JSON object"
+  bad_repo plugin.json '{"name": "\u0067ood"}'
+  up test/bad --all --dest D
+  test -f D/good/plugin.json || fail "escaped name not decoded"
+  rm -rf D
+  bad_repo plugin.json '{"name": "caf\u00e9"}'
+  if up test/bad --all --dest D > err.log 2>&1; then fail "a decoded non-ASCII name was accepted"; fi
+  has err.log "Invalid plugin name"
+  test ! -e D || fail "a non-ASCII name installed something"
   bad_repo plugin.json '{"name": "a", "name2": "ok"}'
   up test/bad --all --dest D
   test -f D/a/plugin.json || fail "valid one-letter name refused"

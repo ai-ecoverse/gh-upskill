@@ -754,10 +754,28 @@ copy_skill() {
 
 json_flat() {
   [[ -f "$1" && ! -L "$1" ]] || return 1
-  awk '
+  local out
+  out=$(awk '
 { buf = buf $0 "\n" }
 function ch() { return substr(buf, i, 1) }
 function ws() { while (i <= n && index(" \t\r\n", substr(buf, i, 1)) > 0) i++ }
+function hex(h,   k, d, v) {
+  v = 0
+  for (k = 1; k <= 4; k++) {
+    d = index("0123456789abcdef", tolower(substr(h, k, 1)))
+    if (d == 0) { bad = 1; return 0 }
+    v = v * 16 + d - 1
+  }
+  return v
+}
+function oct(b) { return sprintf("\\0%o", b) }
+function utf8(v) {
+  if (v == 0 || (v >= 55296 && v <= 57343)) return "?"
+  if (v == 92) return "\\\\"
+  if (v < 128) return sprintf("%c", v)
+  if (v < 2048) return oct(192 + int(v / 64)) oct(128 + v % 64)
+  return oct(224 + int(v / 4096)) oct(128 + int(v / 64) % 64) oct(128 + v % 64)
+}
 function str(   s, c, e) {
   s = ""; i++
   while (i <= n) {
@@ -765,7 +783,8 @@ function str(   s, c, e) {
     if (c == "\\") {
       e = substr(buf, i + 1, 1); i += 2
       if (e == "n" || e == "t" || e == "r") s = s " "
-      else if (e == "u") { s = s "?"; i += 4 }
+      else if (e == "u") { s = s utf8(hex(substr(buf, i, 4))); i += 4 }
+      else if (e == "\\") s = s "\\\\"
       else if (e != "b" && e != "f") s = s e
       continue
     }
@@ -824,7 +843,8 @@ END {
   ws()
   if (bad || i <= n) exit 1
   printf "%s", out
-}' "$1" 2>/dev/null
+}' "$1" 2>/dev/null) || return 1
+  [[ -z "$out" ]] || printf '%b\n' "$out"
 }
 
 mcp_servers() {
@@ -913,7 +933,6 @@ plugin_name() {
 discover_plugins() {
   local search_dir="$1" f parent root manifest strict r other nested
   local -a roots=() kept=()
-  kept=()
   if manifest=$(plugin_manifest "$search_dir"); then
     plugin_name "$manifest" 1 "${manifest#"$_UPS_SRC_ROOT"/}"
     printf '%s\t%s\t%s\n' "$_UPS_PLUGIN_NAME" "$search_dir" "$manifest"
@@ -929,12 +948,23 @@ discover_plugins() {
     roots+=("$root")
   done < <(find "$search_dir" \( -name .git -o -name node_modules \) -prune -o -type f -name plugin.json -print0 2>/dev/null)
   [[ ${#roots[@]} -gt 0 ]] || return 0
-  local -a v_names=() v_manifests=()
-  local i j
+  local -a v_names=() v_manifests=() depths=() ordered=()
+  local i d max=0 slashes
+  for r in "${roots[@]}"; do
+    slashes="${r//[!\/]/}"
+    depths+=("${#slashes}")
+    [[ ${#slashes} -le $max ]] || max=${#slashes}
+  done
+  for ((d = 0; d <= max; d++)); do
+    for ((i = 0; i < ${#roots[@]}; i++)); do
+      [[ "${depths[$i]}" -ne $d ]] || ordered+=("${roots[$i]}")
+    done
+  done
+  roots=("${ordered[@]}")
   for r in "${roots[@]}"; do
     nested=""
     for other in ${kept[@]+"${kept[@]}"}; do
-      if [[ "$r" == "$other" ]]; then nested=1; break; fi
+      if [[ "$r" == "$other" || "$r" == "$other"/* ]]; then nested=1; break; fi
     done
     [[ -z "$nested" ]] || continue
     manifest=$(plugin_manifest "$r") || continue
@@ -950,11 +980,6 @@ discover_plugins() {
   local listing names
   listing=$(mktemp "$_UPS_TMPDIR/plugins.XXXXXX")
   for ((i = 0; i < ${#kept[@]}; i++)); do
-    nested=""
-    for ((j = 0; j < ${#kept[@]}; j++)); do
-      if [[ "${kept[$i]}" == "${kept[$j]}"/* ]]; then nested=1; break; fi
-    done
-    [[ -z "$nested" ]] || continue
     printf '%s\t%s\t%s\n' "${v_names[$i]}" "${kept[$i]}" "${v_manifests[$i]}" >>"$listing"
   done
   names=$(awk -F '\t' 'seen[$1]++ { print $1; exit }' "$listing")
