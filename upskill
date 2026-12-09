@@ -2754,18 +2754,24 @@ main() {
       done
     fi
     if [[ -n "$install_all" && -s "$tmpfile" ]]; then
-      local lname lpath ldesc clash dest_skills_dir_for_check=".agents/skills"
+      local lpath clash found_clash="" clash_path="" dest_skills_dir_for_check=".agents/skills"
       [[ -z "$global_install" ]] || dest_skills_dir_for_check="$HOME/.agents/skills"
       [[ -z "$dest_path" ]] || dest_skills_dir_for_check="$dest_path"
-      while IFS='|' read -r lname lpath ldesc; do
-        clash="$(basename "$(dirname "$lpath")")"
-        for pline in "${plugin_lines[@]}"; do
-          if [[ "${pline%%$'\t'*}" == "$clash" && "${dest_skills_dir_for_check%/}" == "${dest_plugins_dir%/}" ]]; then
-            rm -f "$tmpfile"
-            die "Plugin \"$clash\" and the skill in ${lpath#"$search_dir"/} would both install to $dest_plugins_dir/$clash; install them separately with --plugin and --no-plugin --skill, to different --dest folders"
-          fi
-        done
-      done <"$tmpfile"
+      if [[ "${dest_skills_dir_for_check%/}" == "${dest_plugins_dir%/}" ]]; then
+        while IFS='|' read -r _ lpath _; do
+          clash="$(basename "$(dirname "$lpath")")"
+          for pline in "${plugin_lines[@]}"; do
+            if [[ -z "$found_clash" && "${pline%%$'\t'*}" == "$clash" ]]; then
+              found_clash="$clash"
+              clash_path="${lpath#"$search_dir"/}"
+            fi
+          done
+        done <"$tmpfile"
+      fi
+      if [[ -n "$found_clash" ]]; then
+        rm -f "$tmpfile"
+        die "Plugin \"$found_clash\" and the skill in $clash_path would both install to $dest_plugins_dir/$found_clash; install them separately with --plugin and --no-plugin --skill, to different --dest folders"
+      fi
     fi
     log "Installing ${#plugin_lines[@]} plugin(s) to $dest_plugins_dir"
     local plugin_count=0 plugin_index=0 pprefix

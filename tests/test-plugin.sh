@@ -322,7 +322,8 @@ t_multi_select() {
   test ! -e D/alpha || fail "alpha installed"
   test ! -e D/loose || fail "--plugin installed a loose skill"
   up test/multi --plugin alpha --plugin beta --dest E
-  test -d E/alpha && test -d E/beta || fail "repeated --plugin"
+  test -d E/alpha || fail "repeated --plugin: alpha missing"
+  test -d E/beta || fail "repeated --plugin: beta missing"
   test ! -e E/loose || fail "--plugin installed a loose skill"
   if up test/multi --plugin nope --dest F 2> nope.log; then fail "unknown plugin should fail"; fi
   has nope.log "Plugin not found: nope"
@@ -463,7 +464,7 @@ t_invalid_names() {
     has err.log "Invalid plugin name"
     has err.log "--no-plugin"
     test ! -e D || fail "name '$name' installed something"
-    test ! -e escape && test ! -e ../escape && test ! -e "$HOME/.agents" || fail "name '$name' wrote outside"
+    if [[ -e escape || -e ../escape || -e "$HOME/.agents" ]]; then fail "name '$name' wrote outside"; fi
   done
   up test/bad --no-plugin --all --dest D
   test -f D/s/SKILL.md || fail "--no-plugin with an invalid manifest"
