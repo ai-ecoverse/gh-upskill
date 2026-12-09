@@ -4,7 +4,7 @@
 
 [![81% Vibe_Coded](https://img.shields.io/badge/81%25-Vibe_Coded-ff69b4?style=for-the-badge&logo=robot&logoColor=white)](https://github.com/ai-ecoverse/vibe-coded-badge-action)
 
-Install [Agent Skills](https://agentskills.io) from GitHub repositories.
+Install [Agent Skills](https://agentskills.io) and whole [Agent Plugins](https://agent-plugins.org) from GitHub repositories.
 
 > **Note:** This tool implements the [agentskills.io specification](https://agentskills.io/specification). Your AI agent (Claude Code, Cursor, VS Code, etc.) likely already supports this spec natively and can discover skills automatically. This tool is primarily useful for:
 > - Installing skills from private repositories
@@ -51,15 +51,52 @@ upskill anthropics/skills --all --force
 
 Reinstalling a skill that upskill installed updates it in place, with or without `--force` (see [Updating skills](#updating-skills)).
 
+### Agent Plugins
+
+An [Agent Plugin](https://agent-plugins.org) ([spec](https://github.com/agentplugins/agent-plugins-spec) 1.0 and 1.1) is a folder with a `plugin.json` manifest, skills in `skills/`, MCP servers in `mcp.json` and hooks in `hooks.json`. upskill treats a folder as a plugin when it has a root `plugin.json`, or else one of the vendor manifests `.claude-plugin/plugin.json`, `.grok-plugin/plugin.json` or `.cursor-plugin/plugin.json`. The folder can be the repository root, the `--path` folder, or any folder below it.
+
+Plugin mode is the default. A plugin is installed whole and unchanged (manifests, `skills/`, `mcp.json` or the vendor `.mcp.json`, `hooks.json`, assets) to `~/.agents/plugins/<name>/`, where `<name>` is the manifest's `name`. `--dest` installs it to `<dest>/<name>/` instead. A name that breaks the spec's rules (1-64 characters of `a-z`, `0-9`, `-` and `.`, starting and ending with a letter or digit, no `--` or `..`) is refused.
+
+```
+upskill fal-ai-community/fal-grok-plugin --list             # The plugin, its skills and MCP servers
+upskill fal-ai-community/fal-grok-plugin --all              # Install it to ~/.agents/plugins/fal-ai
+upskill adobe/skills --plugin adobe-analytics                # One plugin out of several, by manifest name
+upskill adobe/skills --plugin adobe-analytics --plugin web   # --plugin is repeatable
+upskill adobe/skills --all                                   # Every plugin, plus the skills outside them
+upskill adobe/skills --path plugins/aem/edge-delivery-services --all  # The plugin in that folder
+```
+
+`--list` shows each plugin with its skills and its MCP servers (name and URL, or command and arguments, read from `mcp.json` or `.mcp.json`) before you install anything:
+
+```
+fal-ai (.grok-plugin/plugin.json)
+Create images, videos, music, voice and 3D from a prompt, right in chat. ...
+  Skills:
+    fal-media (skills/fal-media/SKILL.md)
+    ...
+  MCP servers (.mcp.json):
+    fal  https://mcp.fal.ai/mcp-relay (http)
+```
+
+- Skills inside a plugin belong to it and are not installed separately. With `--all`, skills outside every plugin folder are installed as skills, as before.
+- With several plugins and neither `--all` nor `--plugin`, upskill lists them and exits non-zero.
+- `--skill <name>` installs only that skill, even from a plugin, and implies `--no-plugin`.
+- `--no-plugin` ignores manifests and installs only `SKILL.md` folders, wherever they are (the behaviour before plugin support).
+- A repository without a manifest installs skills exactly as before.
+
+upskill only copies files. It writes no MCP client configuration, starts no server and connects to nothing beyond fetching the repository. Loading a plugin's skills, MCP servers and hooks is the agent's job.
+
+Installed plugins get the same `.upskill` marker as skills, with `"type": "plugin"` and `"plugin": "<name>"` in place of `"skill"`, so `list`, `info`, `outdated` and `update` work on them the same way. An update writes the plugin's vendor manifests (`.mcp.json` and files in `.*-plugin/` folders) like any other upstream file; other existing dotfiles are kept as for skills.
+
 ### Subcommands
 
 | Subcommand | Description |
 |------------|-------------|
-| `list [--dest D]` | List local skills, with the source and short commit they were installed from |
-| `info <name> [--dest D]` | Show details about a local skill, including its source, path and commit |
+| `list [--dest D]` | List local skills and plugins, with the source and short commit they were installed from |
+| `info <name> [--dest D]` | Show details about a local skill or plugin, including its source, path and commit (and a plugin's skills and MCP servers) |
 | `read <name>` | Print the SKILL.md content of a locally installed skill |
-| `outdated [--dest D]` | List installed skills whose source has newer commits for their path |
-| `update <name>... \| --all [--dest D] [--force]` | Update installed skills in place from their recorded source |
+| `outdated [--dest D]` | List installed skills and plugins whose source has newer commits for their path |
+| `update <name>... \| --all [--dest D] [--force]` | Update installed skills and plugins in place from their recorded source |
 | `search <query>` | Search ClawHub and Tessl skill registries |
 
 ```
@@ -71,7 +108,7 @@ upskill update --all                # Update them in place
 upskill search "pdf converter"      # Search registries
 ```
 
-Without `--dest`, `list`, `outdated` and `update` look in the same folders as `list`: `.agents/skills`, `.skills`, `.claude/skills`, `.pi/skills`, `~/.pi/agent/skills`, `~/.agents/skills`, `~/.skills` and `~/.claude/skills`. With `--dest`, they look only in that folder.
+Without `--dest`, `list`, `outdated` and `update` look in the same folders as `list`: `.agents/skills`, `.skills`, `.claude/skills`, `.pi/skills`, `~/.pi/agent/skills`, `~/.agents/skills`, `~/.skills` and `~/.claude/skills`, and for plugins in `~/.agents/plugins`. With `--dest`, they look only in that folder.
 
 ### Updating skills
 
@@ -149,8 +186,11 @@ Use `-p` or `--path` to restrict skill discovery to a subfolder within the repos
 ```
 upskill adobe/skills --path plugins/aem/edge-delivery-services --list
 upskill adobe/skills --path plugins/aem/edge-delivery-services --all
+upskill adobe/skills --path plugins/aem/edge-delivery-services --no-plugin --all
 upskill adobe/skills --path plugins/aem/edge-delivery-services --skill content-driven-development
 ```
+
+That folder is an Agent Plugin, so `--all` installs the whole plugin to `~/.agents/plugins/aem-edge-delivery-services/`. `--no-plugin --all` installs only its skills to `.agents/skills/`, as `--all` did before plugin support.
 
 This is equivalent to the Vercel Skills CLI's tree-URL syntax:
 ```
@@ -187,9 +227,11 @@ This is useful for compatibility with tools that expect skills in different loca
 | `-b, --branch <ref>` | Branch, tag, or commit to clone |
 | `-p, --path <subfolder>` | Only discover skills under this subfolder |
 | `--dest, --dest-path <path>` | Custom destination path (overrides `-g`) |
-| `--list` | List available skills without installing |
-| `--skill <name>` | Install specific skill(s) (repeatable) |
-| `--all` | Install all discovered skills |
+| `--list` | List available plugins (with their skills and MCP servers) and skills without installing |
+| `--skill <name>` | Install specific skill(s) (repeatable); implies `--no-plugin` |
+| `--plugin <name>` | Install specific plugin(s) by manifest name (repeatable) |
+| `--all` | Install all discovered plugins, and the skills outside them (all skills with `--no-plugin`) |
+| `--no-plugin` | Ignore plugin manifests and install only `SKILL.md` folders |
 | `--force` | Replace existing skill directories that have no `.upskill` marker |
 | `-i` | Add `.agents/skills/` to `.gitignore` |
 | `-q, --quiet` | Reduce output |
@@ -197,8 +239,8 @@ This is useful for compatibility with tools that expect skills in different loca
 ## How it works
 
 1. With git, gh, tar and unzip available, downloads a ZIP archive and falls back to `gh repo clone` if needed.
-2. When any of those tools is missing and `jq` is available (or `unzip` is unavailable), uses `curl` and `jq` with GitHub's recursive git trees API to discover `**/SKILL.md`. Downloads manifests for discovery, then the selected skills' files individually through the contents API, pinned to the resolved commit. No archive extraction or git is needed. Desktop installations with `unzip` but no `jq` retain the ZIP path.
-3. Copies selected skill directories, including hidden files and executable modes, to the destination, and writes a `.upskill` marker with the source, path, resolved commit and installed files. If the destination already has a marker, upskill updates it in place instead.
+2. When any of those tools is missing and `jq` is available (or `unzip` is unavailable), uses `curl` and `jq` with GitHub's recursive git trees API to discover `**/SKILL.md` and plugin manifests. Downloads `SKILL.md`, `plugin.json`, `mcp.json` and `.mcp.json` for discovery, then the selected skills' files individually through the contents API, pinned to the resolved commit. No archive extraction or git is needed. Desktop installations with `unzip` but no `jq` retain the ZIP path.
+3. Copies selected skill directories and plugin folders, including hidden files and executable modes, to the destination, and writes a `.upskill` marker with the source, path, resolved commit and installed files. If the destination already has a marker, upskill updates it in place instead.
 
 Authentication uses `GITHUB_TOKEN`, then `GH_TOKEN`, then `gh auth token` if available. This supports private repositories and higher API rate limits. Errors distinguish rate limits from permission failures. The REST path rejects truncated trees and unsafe paths instead of installing an incomplete or unsafe skill. Symbolic links with absolute targets or `..` components are rejected. ClawHub's ZIP downloads still require `unzip`; Tessl skills that resolve to GitHub can use the REST path.
 
@@ -250,7 +292,7 @@ Using `--dest-path` disables this auto-detection — skills are only installed t
 ## Development
 
 - Lint: `make lint` (shellcheck)
-- Test: `make test` (portable fixtures, offline marker/update fixtures in `tests/test-update.sh`, plus network integration tests). `UPSKILL=/path/to/upskill bash tests/test-update.sh` runs the update tests against another build.
+- Test: `make test` (portable fixtures, offline marker/update fixtures in `tests/test-update.sh`, offline Agent Plugin fixtures in `tests/test-plugin.sh` and `tests/fixtures/plugin-repos`, plus network integration tests). `UPSKILL=/path/to/upskill bash tests/test-update.sh` (or `tests/test-plugin.sh`) runs those tests against another build.
 - Kernel: `bash tests/test-kernel.sh` (Node 24+, npm and network required). Runs actual WASM bash, coreutils, curl, jq, sed, gawk, grep and findutils through the Node kernel entry, with no Chrome harness. It serves the checkout's installer/scripts through the test transport so PR changes are exercised, then installs a public skill from the real GitHub API. It also installs `ai-ecoverse/skills`' slack skill at `1fd7a31` into `/usr/share/skills` with a SLICC 6-style marker and state files, then checks `outdated` and `update`. CI supplies `GH_TOKEN` for API limits; a local shell can supply either token variable.
 - Package: `bash tests/test-package.sh` (part of `make test`; Node and npm). Packs the npm package and checks what it ships, that both bins are executable bash scripts, that `prepack` writes the package's version into `upskill` (`scripts/stamp-version.sh`; a checkout's `0.0.0` stays unstamped), and that `npm install -g` runs both.
 - Package in the kernel: `bash tests/test-package-kernel.sh` (Node 24+, npm and network required). Installs the packed package with seven's `wasi-pnpm` (`pnpm add -g`) in slicc-kernel and runs `upskill` and `gh-upskill` from `$PNPM_HOME/bin` and `/usr/bin`, then from a tools root as seven installs it (root-owned `/usr/bin/upskill`), and checks that `install.sh` leaves a preinstalled `upskill` alone.

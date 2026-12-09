@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "fal": {
+      "type": "http",
+      "url": "https://mcp.fal.example.test/mcp-relay",
+      "note": "Hosted MCP server, Streamable HTTP with OAuth; no API key."
+    }
+  }
+}

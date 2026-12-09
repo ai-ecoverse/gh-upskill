@@ -86,6 +86,24 @@ try {
     jq -e --arg old "$old" '.sha != $old and (.sha | test("^[0-9a-f]{40}$")) and (.files | index("scripts/slack-support.jsh") | not)' "$S/slack/.upskill"
     upskill outdated --dest "$S" > /home/outdated-after.log
     grep -q 'up to date' /home/outdated-after.log
+    P=/home/plugins
+    aa=fcf4dcb5a02b58e4e1fb14ffb7f18862a5f0c0c0
+    upskill adobe/skills -b "$aa" --path plugins/adobe-analytics --all --dest "$P"
+    test -f "$P/adobe-analytics/plugin.json"
+    test -f "$P/adobe-analytics/mcp.json"
+    test -f "$P/adobe-analytics/.mcp.json"
+    test -f "$P/adobe-analytics/.claude-plugin/plugin.json"
+    test -f "$P/adobe-analytics/skills/aa-kpi-pulse/SKILL.md"
+    test ! -e "$P/aa-kpi-pulse"
+    jq -e --arg aa "$aa" '.kind == "github" and .type == "plugin" and .plugin == "adobe-analytics" and .path == "plugins/adobe-analytics" and .sha == $aa and (.files | index(".mcp.json"))' "$P/adobe-analytics/.upskill"
+    upskill update adobe-analytics --dest "$P" 2> /home/plugin-update.log
+    grep -q 'adobe-analytics is up to date' /home/plugin-update.log
+    upskill list --dest "$P" > /home/plugin-installed.log
+    grep -q 'adobe/skills@fcf4dcb' /home/plugin-installed.log
+    upskill info adobe-analytics --dest "$P" > /home/plugin-info.log
+    grep -q 'Plugin: adobe-analytics' /home/plugin-info.log
+    grep -q 'adobe-analytics  https://aa-mcp.adobe.io/mcp (streamable-http)' /home/plugin-info.log
+    grep -q 'aa-kpi-pulse (skills/aa-kpi-pulse/SKILL.md)' /home/plugin-info.log
   `], {cwd: '/home'});
   process.stdout.write(result.stdout);
   process.stderr.write(result.stderr);

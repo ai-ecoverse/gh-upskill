@@ -9,6 +9,7 @@ require_cmd() { command -v "$1" >/dev/null 2>&1; }
 bash "$ROOT_DIR/tests/test-portable.sh"
 bash "$ROOT_DIR/tests/test-frontmatter.sh"
 bash "$ROOT_DIR/tests/test-update.sh"
+bash "$ROOT_DIR/tests/test-plugin.sh"
 
 if ! require_cmd curl; then
   echo "SKIP: curl not installed" >&2
@@ -72,7 +73,12 @@ echo "Test 7: --path subfolder filtering ..."
 test -d path-filtered-skills || { echo "FAIL: path-filtered-skills directory missing"; exit 1; }
 count_path=$(find path-filtered-skills -name 'SKILL.md' -type f | wc -l | tr -d ' ')
 [[ "$count_path" -gt 0 ]] || { echo "FAIL: No skills found with --path filter"; exit 1; }
-echo "  Found $count_path skill(s) with --path filter"
+test -f path-filtered-skills/aem-edge-delivery-services/plugin.json || { echo "FAIL: plugin folder not installed whole"; exit 1; }
+echo "  Found $count_path skill(s) in the plugin installed with --path"
+"$ROOT_DIR/upskill" adobe/skills -b main --path plugins/aem/edge-delivery-services --no-plugin --all --dest-path path-filtered-no-plugin
+test ! -e path-filtered-no-plugin/aem-edge-delivery-services || { echo "FAIL: --no-plugin installed the plugin"; exit 1; }
+count_no_plugin=$(find path-filtered-no-plugin -mindepth 2 -maxdepth 2 -name 'SKILL.md' -type f | wc -l | tr -d ' ')
+[[ "$count_no_plugin" -gt 0 ]] || { echo "FAIL: --no-plugin installed no skills"; exit 1; }
 
 # --- Test 7b: --path not found suggests alternatives ---
 echo "Test 7b: --path suggests alternatives on miss ..."
