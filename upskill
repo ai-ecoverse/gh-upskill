@@ -1567,6 +1567,8 @@ BEGIN {
     if (fm_start(f)) {
       name = fm_get(f, "name")
       desc = fm_get(f, "description")
+      gsub(/\n/, " ", name)
+      gsub(/\n/, " ", desc)
     }
     if (name == "") {
       d = "."
