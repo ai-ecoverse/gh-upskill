@@ -233,14 +233,15 @@ github_api_request() {
 api_fetch() {
   local prefix="$1" first="${2:-}" plugins="${3:-}" w="$_UPS_API_WORK" n bad rc=0 i path target
   local -a files=()
-  n=$(UPS_PREFIX="$prefix" UPS_SRC="$_UPS_API_SRC" awk -F '\t' -v first="$first" -v plugins="$plugins" -v cfg="$w/curl.cfg" -v xl="$w/exec.list" -v fl="$w/plain.list" -v ll="$w/link.list" -v seen_file="$w/fetched.list" '
+  n=$(UPS_PREFIX="$prefix" UPS_SRC="$_UPS_API_SRC" awk -F '\t' -v first="$first" -v plugins="$plugins" -v cfg="$w/curl.cfg" -v xl="$w/exec.list" -v fl="$w/plain.list" -v ll="$w/link.list" -v dl="$w/dirs.list" -v seen_file="$w/fetched.list" '
 BEGIN {
   prefix = ENVIRON["UPS_PREFIX"]
   src = ENVIRON["UPS_SRC"]
   while ((getline p < seen_file) > 0) seen[p] = 1
   close(seen_file)
-  printf "" > cfg; printf "" > xl; printf "" > fl; printf "" > ll
+  printf "" > cfg; printf "" > xl; printf "" > fl; printf "" > ll; printf "" > dl
 }
+$1 == "D" && first == "" && index($2, prefix) == 1 { print src "/" $2 > dl; next }
 $1 != "B" || err != "" { next }
 first != "" && $6 != "1" && (plugins == "" || $6 != "2") { next }
 prefix != "" && index($3, prefix) != 1 { next }
@@ -255,12 +256,17 @@ prefix != "" && index($3, prefix) != 1 { next }
   else if ($2 == "120000") print $3 > ll
   else { err = "Unsupported GitHub file mode " $2 ": " $3; next }
   seen[$3] = 1
+  d = $3
+  if (sub(/\/[^\/]*$/, "", d) && !(d in made)) { made[d] = 1; print src "/" d > dl }
   print $3 >> seen_file
   print "url = " $4 "\noutput = " $5 > cfg
   n++
 }
 END { if (err != "") print "E" err; else print n + 0 }' "$w/tree.tsv")
   [[ "$n" != E* ]] || die "${n#E}"
+  IFS=$'\n' read -r -d '' -a files <"$w/dirs.list" || true
+  for ((i = 0; i < ${#files[@]}; i += 256)); do mkdir -p "${files[@]:i:256}"; done
+  files=()
   [[ "$n" -gt 0 ]] || return 0
   load_github_token
   local -a args=(-sS -L -g -K "$w/curl.cfg" -w '%{http_code} %{filename_effective}\n' -H 'User-Agent: gh-upskill' -H 'Accept: application/vnd.github.raw+json')
@@ -313,9 +319,16 @@ def url: if .mode == "120000" then "https://api.github.com/repos/\($repo)/git/bl
 def first: if .path | test("(^|/)SKILL\\.md$") then "1" elif .path | test("(^|/)(plugin|mcp|\\.mcp)\\.json$") then "2" else "0" end;
 if .truncated != false or (.tree | type) != "array" then "E\tGitHub tree is truncated or invalid; narrow the repository or use the ZIP/clone path."
 elif any(.tree[]; (.path | type) != "string" or (.path | test("(^/|(^|/)\\.\\.?(/|$)|[\u0000-\u001f|])"))) then "E\tUnsafe path in GitHub tree."
-else "V", (.tree[] | if .type == "tree" then "D\t\($src)/\(.path)" elif .type == "blob" then ["B", (.mode // ""), .path, (url | cfg), ($src + "/" + .path | cfg), first] | join("\t") else empty end)
+else "V", (.tree[] | if .type == "tree" then "D\t\(.path)" elif .type == "blob" then ["B", (.mode // ""), .path, (url | cfg), ($src + "/" + .path | cfg), first] | join("\t") else empty end)
 end' "$_UPS_API_TREE" >"$_UPS_API_WORK/tree.tsv" || true
-  status=$(awk -F '\t' -v dl="$_UPS_API_WORK/dirs.list" 'BEGIN { printf "" > dl } NR == 1 { print } $1 == "D" { print substr($0, 3) > dl }' "$_UPS_API_WORK/tree.tsv")
+  status=$(UPS_SUB="$sub_path" UPS_SRC="$_UPS_API_SRC" awk -F '\t' -v dl="$_UPS_API_WORK/dirs.list" '
+BEGIN { sub_path = ENVIRON["UPS_SUB"]; src = ENVIRON["UPS_SRC"]; printf "" > dl }
+NR == 1 { print }
+$1 == "D" && sub_path != "" { if ($2 == sub_path) found = 1; dirs[++n] = $2 }
+END {
+  if (found) print src "/" sub_path > dl
+  else for (i = 1; i <= n; i++) print src "/" dirs[i] > dl
+}' "$_UPS_API_WORK/tree.tsv")
   [[ "$status" != E$'\t'* ]] || die "${status#E$'\t'}"
   [[ "$status" == V ]] || die "GitHub tree is truncated or invalid; narrow the repository or use the ZIP/clone path."
   mkdir -p "$_UPS_API_SRC"
@@ -511,7 +524,7 @@ write_marker() {
   # $1: skill dir, $2: kind, $3: source, $4: skill name, $5: ref, $6: path,
   # $7: sha, $8: release, $9: file listing the installed files
   local dir="$1" kind="$2" source="$3" skill="$4" ref="$5" path="$6" sha="$7" release="$8" files="$9" type="${10:-}"
-  local tmp="$dir/$MARKER_FILE.tmp" installed="" sep="" f
+  local tmp="$dir/$MARKER_FILE.tmp" installed=""
   installed=$(date -u +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null) || installed=""
   {
     printf '{\n'
@@ -530,12 +543,25 @@ write_marker() {
     printf '  "version": %s,\n' "$MARKER_VERSION"
     [[ -z "$installed" ]] || json_field installed "$installed"
     printf '  "files": ['
-    while IFS= read -r f; do
-      printf '%s\n    ' "$sep"
-      json_str "$f"
-      sep=","
-    done <"$files"
-    if [[ -n "$sep" ]]; then printf '\n  ]\n}\n'; else printf ']\n}\n'; fi
+    awk '
+{
+  s = $0
+  if (s ~ /[\\"\t\r]/) {
+    t = ""
+    for (i = 1; i <= length(s); i++) {
+      c = substr(s, i, 1)
+      if (c == "\\") t = t "\\\\"
+      else if (c == "\"") t = t "\\\""
+      else if (c == "\t") t = t "\\t"
+      else if (c == "\r") t = t "\\r"
+      else t = t c
+    }
+    s = t
+  }
+  printf "%s\n    \"%s\"", sep, s
+  sep = ","
+}
+END { if (sep != "") printf "\n  ]\n}\n"; else printf "]\n}\n" }' "$files"
   } >"$tmp" || return 1
   # The SLICC kernel's mv refuses to replace an existing file ("are the same
   # file"), so remove the old marker first.
@@ -606,9 +632,9 @@ apply_skill_modes() {
   # update), whatever the umask, such as the 077 sudo keeps from a user.
   local dir="$1" mask=$((8#$2)) rel sub
   local dmode fmode xmode
-  dmode=$(printf '%o' $((8#777 & ~mask)))
-  fmode=$(printf '%o' $((8#666 & ~mask)))
-  xmode=$(printf '%o' $((8#777 & ~mask)))
+  printf -v dmode '%o' $((8#777 & ~mask))
+  printf -v fmode '%o' $((8#666 & ~mask))
+  printf -v xmode '%o' $((8#777 & ~mask))
   local -a dirs=("$dir") execs=() plain=()
   local last="" i
   while IFS= read -r rel; do
