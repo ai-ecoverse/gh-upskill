@@ -45,6 +45,27 @@ cat > "$TMP/bin/curl" <<'CURL'
 #!/usr/bin/env bash
 set -e
 PATH="$HOST_PATH"
+config="" args=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -K) config="$2"; shift 2 ;;
+    --parallel-max) shift 2 ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+if [[ -n "$config" ]]; then
+  printf '%s\n' "${args[*]}" >> "$FIXTURES/batches"
+  next_url=""
+  while IFS= read -r line; do
+    value="${line#* = \"}"; value="${value%\"}"; value="${value//\\\"/\"}"; value="${value//\\\\/\\}"
+    case "$line" in
+      "url = "*) next_url="$value" ;;
+      "output = "*) printf '%s %s\n' "$("$0" "${args[@]}" -o "$value" "$next_url")" "$value" ;;
+    esac
+  done < "$config"
+  exit 0
+fi
+set -- "${args[@]}"
 output="/dev/stdout" url="" write_status=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -98,7 +119,12 @@ case "$url" in
           done) | jq -s --arg sha "$sha" '{sha: $sha, truncated: false, tree: .}' > "$output" ;;
         /contents/*)
           path="${rest#/contents/}"; ref="${path##*\?ref=}"; path="${path%%\?*}"
-          cat "$R/commits/$ref/$path" > "$output" ;;
+          if [[ -n "${FAIL_ONCE:-}" && "$repo/$path" == "$FAIL_ONCE" && ! -e "$FIXTURES/failed-once" ]]; then
+            : > "$FIXTURES/failed-once"
+            printf '{"message":"Server Error"}' > "$output"; status=500
+          else
+            cat "$R/commits/$ref/$path" > "$output"
+          fi ;;
         *) printf '{"message":"unexpected URL"}' > "$output"; status=404 ;;
       esac
     fi ;;
@@ -496,6 +522,93 @@ t_invalid_names() {
   test -f D/a/plugin.json || fail "valid one-letter name refused"
 }
 
+t_update_cache_key() {
+  local repo
+  for repo in foo-bar foo_bar; do
+    rm -rf "${FIX:?}/$repo" "$TMP/$repo-src"
+    mkdir -p "$TMP/$repo-src/skills/x" "$TMP/$repo-src/skills/y"
+    printf -- '---\nname: x\ndescription: x\n---\nx from %s\n' "$repo" > "$TMP/$repo-src/skills/x/SKILL.md"
+    printf -- '---\nname: y\ndescription: y\n---\ny from %s\n' "$repo" > "$TMP/$repo-src/skills/y/SKILL.md"
+    mkrepo "$repo" "$C1" "$TMP/$repo-src"
+  done
+  up test/foo-bar --skill x --dest D
+  up test/foo_bar --skill y --dest D
+  up update --all --force --dest D
+  has D/x/SKILL.md "x from foo-bar"
+  has D/y/SKILL.md "y from foo_bar"
+  [[ "$(mj .source D/y)" == test/foo_bar ]] || fail "y source"
+}
+
+t_update_after_failed_download() {
+  up test/spec --plugin acme.tools --dest D
+  up test/spec --skill deploy --dest D
+  rm -f "$FIX/failed-once"
+  if FAIL_ONCE=spec/skills/deploy/scripts/rollback.sh up update --all --force --dest D > upd.log 2>&1; then fail "update with a failed download succeeded"; fi
+  test -e "$FIX/failed-once" || fail "the failing download was never requested"
+  has upd.log "HTTP 500"
+  cmp "$SRC/spec/skills/deploy/scripts/rollback.sh" D/deploy/scripts/rollback.sh || fail "the skill got the failed download"
+  lacks D/deploy/scripts/rollback.sh "Server Error"
+  test -x D/deploy/scripts/rollback.sh || fail "rollback.sh not executable"
+}
+
+scaled_repo() {
+  local n="$1" i src="$TMP/scale-src-$1"
+  rm -rf "$FIX/scale$n" "$src"
+  mkdir -p "$src"
+  printf '{\n  "name": "scale"\n}\n' > "$src/plugin.json"
+  printf '{\n  "mcpServers": {"scale": {"url": "https://scale.example.test/mcp"}}\n}\n' > "$src/mcp.json"
+  for ((i = 1; i <= n; i++)); do
+    mkdir -p "$src/skills/s$i/scripts"
+    printf -- '---\nname: s%s\ndescription: |\n  Skill %s\n  in two lines\n---\ns\n' "$i" "$i" > "$src/skills/s$i/SKILL.md"
+    printf '#!/usr/bin/env bash\necho %s\n' "$i" > "$src/skills/s$i/scripts/run.sh"
+    chmod 755 "$src/skills/s$i/scripts/run.sh"
+    printf 'notes %s\n' "$i" > "$src/skills/s$i/notes.txt"
+  done
+  mkrepo "scale$n" "$C1" "$src"
+}
+
+counted() {
+  local log="$1" bin="$TMP/bin-count" f
+  shift
+  if [[ ! -d "$bin" ]]; then
+    mkdir -p "$bin"
+    for f in "$TMP/bin"/* "$TMP/bin-jq"/*; do
+      printf '#!%s\nprintf "%%s\\n" %s >> "%sCOUNT_LOG"\nexec %s "%s@"\n' "$(command -v bash)" "${f##*/}" '$' "$f" '$' > "$bin/${f##*/}"
+      chmod +x "$bin/${f##*/}"
+    done
+  fi
+  : > "$log"
+  COUNT_LOG="$log" PATH="$bin" "$UPSKILL" "$@"
+}
+
+t_constant_processes() {
+  local n flow small large
+  scaled_repo 3
+  scaled_repo 30
+  for flow in list no-plugin-list plugin skill; do
+    for n in 3 30; do
+      rm -rf "D$n"
+      : > "$FIX/batches"
+      case "$flow" in
+        list) counted "count-$flow-$n" "test/scale$n" --list > "list-$n.log" ;;
+        no-plugin-list) counted "count-$flow-$n" "test/scale$n" --no-plugin --list > "skills-$n.log" ;;
+        plugin) counted "count-$flow-$n" "test/scale$n" --plugin scale --dest "D$n" 2> /dev/null ;;
+        skill) counted "count-$flow-$n" "test/scale$n" --skill s2 --dest "D$n" 2> /dev/null ;;
+      esac
+      [[ "$(wc -l < "$FIX/batches" | tr -d ' ')" -le 2 ]] || fail "$flow on $n skills downloaded in more than two curl batches"
+    done
+    small=$(wc -l < "count-$flow-3" | tr -d ' ')
+    large=$(wc -l < "count-$flow-30" | tr -d ' ')
+    [[ "$small" -eq "$large" ]] || fail "$flow: $small processes for 3 skills, $large for 30: $(sort "count-$flow-30" | uniq -c | tr -s ' \n' ' ')"
+    [[ "$(grep -c '^curl$' "count-$flow-30")" -le 5 ]] || fail "$flow: more than five curl processes"
+  done
+  has list-30.log "    s30 (skills/s30/SKILL.md)"
+  has skills-30.log "Skill 30 in two lines"
+  has skills-30.log "Found 30 skill(s)"
+  test -x D30/s2/scripts/run.sh || fail "run.sh lost its mode"
+  [[ "$(find D30 -name SKILL.md | wc -l | tr -d ' ')" -eq 1 ]] || fail "--skill installed more than one skill"
+}
+
 for mode in api zip; do
   check "spec plugin installs unchanged with a plugin marker" "$mode" t_spec_install
   check "vendor-layout plugin (.grok-plugin, .mcp.json)" "$mode" t_vendor_install
@@ -514,6 +627,9 @@ check "outdated, update, list, info in ~/.agents/plugins" zip t_default_location
 check "unmarked plugin folder: skip, or replace with --force" api t_unmarked_and_force
 check "invalid manifest names are refused" api t_invalid_names
 check "plugin and skill on the same destination folder are refused" api t_collision
+check "process count does not grow with the number of skills" api t_constant_processes
+check "update keeps repositories with similar names apart" api t_update_cache_key
+check "update after a failed download fetches the file again" api t_update_after_failed_download
 
 echo ""
 echo "$PASSED passed, ${#FAILED[@]} failed"

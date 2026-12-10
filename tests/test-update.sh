@@ -54,6 +54,27 @@ cat > "$TMP/fake-curl" <<'CURL'
 #!/usr/bin/env bash
 set -e
 PATH="$HOST_PATH"
+config="" args=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -K) config="$2"; shift 2 ;;
+    --parallel-max) shift 2 ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+if [[ -n "$config" ]]; then
+  printf '%s\n' "${args[*]}" >> "$FIXTURES/batches"
+  next_url=""
+  while IFS= read -r line; do
+    value="${line#* = \"}"; value="${value%\"}"; value="${value//\\\"/\"}"; value="${value//\\\\/\\}"
+    case "$line" in
+      "url = "*) next_url="$value" ;;
+      "output = "*) printf '%s %s\n' "$("$0" "${args[@]}" -o "$value" "$next_url")" "$value" ;;
+    esac
+  done < "$config"
+  exit 0
+fi
+set -- "${args[@]}"
 output="/dev/stdout" url="" write_status=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -331,6 +352,17 @@ t_outdated_fixture() {
   if grep -q '^ *slack ' ahead.log; then fail "marker ahead of path commit reported outdated"; fi
 }
 
+t_update_shares_download() {
+  run test/repo --skill slack --skill other --dest D
+  set_head "$C3"
+  : > "$FIXTURES/requests"
+  run update --all --force --dest D
+  is_v2 D/slack
+  [[ "$(mjq .sha D/other)" == "$C3" ]] || fail "other not updated"
+  [[ "$(grep -c '/git/trees/' "$FIXTURES/requests")" -eq 1 ]] || fail "tree fetched more than once: $(cat "$FIXTURES/requests")"
+  [[ "$(grep -c '/commits/' "$FIXTURES/requests")" -eq 1 ]] || fail "commit resolved more than once"
+}
+
 mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 t_update_keeps_folder_modes() {
   umask 022
@@ -400,6 +432,7 @@ check "no marker: skip, or replace with --force" t_no_marker_keeps_old_behaviour
 check "reads a SLICC 6 marker (compact)" t_slicc6_marker_compact
 check "reads a SLICC 6 marker (pretty-printed)" t_slicc6_marker_pretty
 check "outdated against a fixture" t_outdated_fixture
+check "update downloads a repository once for all its skills" t_update_shares_download
 check "update keeps the skill folder's modes" t_update_keeps_folder_modes
 check "install takes the destination's modes" t_install_takes_destination_modes
 check "update argument errors" t_update_errors

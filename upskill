@@ -130,18 +130,16 @@ trap cleanup EXIT
 # --- GitHub authentication & HTTP helpers ---
 
 _GITHUB_TOKEN=""
+_GITHUB_TOKEN_LOADED=""
 
-get_github_token() {
-  if [[ -n "$_GITHUB_TOKEN" ]]; then
-    printf '%s' "$_GITHUB_TOKEN"
-    return
-  fi
+load_github_token() {
+  [[ -z "$_GITHUB_TOKEN_LOADED" ]] || return 0
   local token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
   if [[ -z "$token" ]] && command -v gh >/dev/null 2>&1; then
     token=$(gh auth token 2>/dev/null) || true
   fi
   _GITHUB_TOKEN="${token:-}"
-  printf '%s' "$_GITHUB_TOKEN"
+  _GITHUB_TOKEN_LOADED=1
 }
 
 github_curl() {
@@ -155,8 +153,8 @@ github_curl() {
     shift 2
   fi
   local url="$1"
-  local token
-  token=$(get_github_token)
+  load_github_token
+  local token="$_GITHUB_TOKEN"
 
   local -a curl_args=(-sS -L -w '%{http_code}')
   curl_args+=(-H 'User-Agent: gh-upskill')
@@ -185,8 +183,8 @@ handle_github_error() {
   # $2: response body (optional)
   local status="$1"
   local body="${2:-}"
-  local token
-  token=$(get_github_token)
+  load_github_token
+  local token="$_GITHUB_TOKEN"
 
   case "$status" in
     000|"")
@@ -232,42 +230,93 @@ github_api_request() {
   fi
 }
 
-api_file() {
-  local path="$1" mode="$2" encoded
-  encoded=$(jq -rn --arg path "$path" '$path | split("/") | map(@uri) | join("/")')
-  mkdir -p "$(dirname "$_UPS_API_SRC/$path")"
-  local url="https://api.github.com/repos/$_UPS_API_REPO/contents/$encoded?ref=$_UPS_API_SHA"
-  if [[ "$mode" == 120000 ]]; then
-    local sha
-    sha=$(jq -er --arg path "$path" '.tree[] | select(.path == $path) | .sha' "$_UPS_API_TREE")
-    url="https://api.github.com/repos/$_UPS_API_REPO/git/blobs/$sha"
+api_fetch() {
+  local prefix="$1" first="${2:-}" plugins="${3:-}" w="$_UPS_API_WORK" n bad rc=0 i path target
+  local -a files=()
+  n=$(UPS_PREFIX="$prefix" UPS_SRC="$_UPS_API_SRC" awk -F '\t' -v first="$first" -v plugins="$plugins" -v cfg="$w/curl.cfg" -v xl="$w/exec.list" -v fl="$w/plain.list" -v ll="$w/link.list" -v dl="$w/dirs.list" -v bl="$w/batch.list" -v seen_file="$w/fetched.list" '
+BEGIN {
+  prefix = ENVIRON["UPS_PREFIX"]
+  src = ENVIRON["UPS_SRC"]
+  while ((getline p < seen_file) > 0) seen[p] = 1
+  close(seen_file)
+  printf "" > cfg; printf "" > xl; printf "" > fl; printf "" > ll; printf "" > dl; printf "" > bl
+}
+$1 == "D" && first == "" && index($2, prefix) == 1 { print src "/" $2 > dl; next }
+$1 != "B" || err != "" { next }
+first != "" && $6 != "1" && (plugins == "" || $6 != "2") { next }
+prefix != "" && index($3, prefix) != 1 { next }
+($3 in seen) { next }
+{
+  if (first != "" && $2 == "120000") {
+    if ($3 == "SKILL.md" || $3 ~ /\/SKILL\.md$/) err = "SKILL.md must be a regular file: " $3
+    next
+  }
+  if ($2 == "100755") print src "/" $3 > xl
+  else if ($2 == "100644") print src "/" $3 > fl
+  else if ($2 == "120000") print $3 > ll
+  else { err = "Unsupported GitHub file mode " $2 ": " $3; next }
+  seen[$3] = 1
+  d = $3
+  if (sub(/\/[^\/]*$/, "", d) && !(d in made)) { made[d] = 1; print src "/" d > dl }
+  print $3 > bl
+  print "url = " $4 "\noutput = " $5 > cfg
+  n++
+}
+END { if (err != "") print "E" err; else print n + 0 }' "$w/tree.tsv")
+  [[ "$n" != E* ]] || die "${n#E}"
+  IFS=$'\n' read -r -d '' -a files <"$w/dirs.list" || true
+  for ((i = 0; i < ${#files[@]}; i += 256)); do mkdir -p "${files[@]:i:256}"; done
+  files=()
+  [[ "$n" -gt 0 ]] || return 0
+  load_github_token
+  local -a args=(-sS -L -g -K "$w/curl.cfg" -w '%{http_code} %{filename_effective}\n' -H 'User-Agent: gh-upskill' -H 'Accept: application/vnd.github.raw+json')
+  [[ -z "$_GITHUB_TOKEN" ]] || args+=(-H "Authorization: Bearer ${_GITHUB_TOKEN}")
+  curl --parallel --parallel-max 8 "${args[@]}" >"$w/curl.out" 2>/dev/null || rc=$?
+  if [[ $rc -eq 2 ]]; then
+    curl "${args[@]}" >"$w/curl.out" 2>/dev/null || true
   fi
-  github_curl -o "$_UPS_API_SRC/$path" "$url" "application/vnd.github.raw+json"
-  if [[ ! "$_GITHUB_CURL_STATUS" =~ ^2 ]]; then
-    handle_github_error "$_GITHUB_CURL_STATUS" "$(cat "$_UPS_API_SRC/$path")"
+  bad=$(awk -v n="$n" '$1 !~ /^2/ { print; bad = 1; exit } { ok++ } END { if (!bad && ok < n) print "000 " }' "$w/curl.out")
+  if [[ -n "$bad" ]]; then
+    local body=""
+    body=$(cat "${bad#* }" 2>/dev/null) || body=""
+    api_discard_batch
+    handle_github_error "${bad%% *}" "$body"
   fi
-  case "$mode" in
-    100755) chmod 755 "$_UPS_API_SRC/$path" ;;
-    100644) chmod 644 "$_UPS_API_SRC/$path" ;;
-    120000)
-      local target
-      target=$(cat "$_UPS_API_SRC/$path")
-      if [[ -z "$target" || "$target" == /* || "$target" =~ (^|/)\.\.(/|$) ]]; then
-        die "Unsafe symbolic link in repository: $path"
-      fi
-      rm "$_UPS_API_SRC/$path"
-      ln -s "$target" "$_UPS_API_SRC/$path"
-      ;;
-    *) die "Unsupported GitHub file mode $mode: $path" ;;
-  esac
+  IFS=$'\n' read -r -d '' -a files <"$w/exec.list" || true
+  for ((i = 0; i < ${#files[@]}; i += 256)); do chmod 755 "${files[@]:i:256}"; done
+  files=()
+  IFS=$'\n' read -r -d '' -a files <"$w/plain.list" || true
+  for ((i = 0; i < ${#files[@]}; i += 256)); do chmod 644 "${files[@]:i:256}"; done
+  files=()
+  IFS=$'\n' read -r -d '' -a files <"$w/link.list" || true
+  for path in ${files[@]+"${files[@]}"}; do
+    target=$(cat "$_UPS_API_SRC/$path")
+    if [[ -z "$target" || "$target" == /* || "$target" =~ (^|/)\.\.(/|$) ]]; then
+      api_discard_batch
+      die "Unsafe symbolic link in repository: $path"
+    fi
+    rm "$_UPS_API_SRC/$path"
+    ln -s "$target" "$_UPS_API_SRC/$path"
+  done
+  cat "$w/batch.list" >>"$w/fetched.list"
+}
+
+api_discard_batch() {
+  local -a batch=()
+  local i
+  IFS=$'\n' read -r -d '' -a batch <"$_UPS_API_WORK/batch.list" || true
+  for ((i = 0; i < ${#batch[@]}; i++)); do batch[i]="$_UPS_API_SRC/${batch[i]}"; done
+  for ((i = 0; i < ${#batch[@]}; i += 256)); do rm -f "${batch[@]:i:256}"; done
 }
 
 download_api_repository() {
   require_cmd jq
   _UPS_API_REPO="$1"
-  local ref="$2" sub_path="$4" plugins="${5:-}" encoded path mode
+  local ref="$2" sub_path="$4" plugins="${5:-}" encoded status i
+  local -a dirs=()
   _UPS_API_SRC="$3"
-  _UPS_API_TREE="$(dirname "$_UPS_API_SRC")/tree.json"
+  _UPS_API_WORK="${_UPS_API_SRC%/*}"
+  _UPS_API_TREE="$_UPS_API_WORK/tree.json"
   if [[ -z "$ref" ]]; then
     github_api_request "https://api.github.com/repos/$_UPS_API_REPO"
     ref=$(printf '%s' "$_GITHUB_CURL_BODY" | jq -er '.default_branch')
@@ -277,38 +326,36 @@ download_api_repository() {
   github_api_request "https://api.github.com/repos/$_UPS_API_REPO/commits/$encoded"
   _UPS_API_SHA=$(printf '%s' "$_GITHUB_CURL_BODY" | jq -er '.sha')
   github_api_request -o "$_UPS_API_TREE" "https://api.github.com/repos/$_UPS_API_REPO/git/trees/$_UPS_API_SHA?recursive=1"
-  jq -e '.truncated == false and (.tree | type == "array")' "$_UPS_API_TREE" >/dev/null || die "GitHub tree is truncated or invalid; narrow the repository or use the ZIP/clone path."
-  jq -e 'all(.tree[]; (.path | test("(^/|(^|/)\\.\\.?(/|$)|[\u0000-\u001f|])") | not))' "$_UPS_API_TREE" >/dev/null || die "Unsafe path in GitHub tree."
+  jq -r --arg repo "$_UPS_API_REPO" --arg sha "$_UPS_API_SHA" --arg src "$_UPS_API_SRC" '
+def cfg: "\"" + (gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\"";
+def url: if .mode == "120000" then "https://api.github.com/repos/\($repo)/git/blobs/\(.sha)" else "https://api.github.com/repos/\($repo)/contents/\(.path | split("/") | map(@uri) | join("/"))?ref=\($sha)" end;
+def first: if .path | test("(^|/)SKILL\\.md$") then "1" elif .path | test("(^|/)(plugin|mcp|\\.mcp)\\.json$") then "2" else "0" end;
+if .truncated != false or (.tree | type) != "array" then "E\tGitHub tree is truncated or invalid; narrow the repository or use the ZIP/clone path."
+elif any(.tree[]; (.path | type) != "string" or (.path | test("(^/|(^|/)\\.\\.?(/|$)|[\u0000-\u001f|])"))) then "E\tUnsafe path in GitHub tree."
+else "V", (.tree[] | if .type == "tree" then "D\t\(.path)" elif .type == "blob" then ["B", (.mode // ""), .path, (url | cfg), ($src + "/" + .path | cfg), first] | join("\t") else empty end)
+end' "$_UPS_API_TREE" >"$_UPS_API_WORK/tree.tsv" || true
+  status=$(UPS_SUB="$sub_path" UPS_SRC="$_UPS_API_SRC" awk -F '\t' -v dl="$_UPS_API_WORK/dirs.list" '
+BEGIN { sub_path = ENVIRON["UPS_SUB"]; src = ENVIRON["UPS_SRC"]; printf "" > dl }
+NR == 1 { print }
+$1 == "D" && sub_path != "" { if ($2 == sub_path) found = 1; dirs[++n] = $2 }
+END {
+  if (found) print src "/" sub_path > dl
+  else for (i = 1; i <= n; i++) print src "/" dirs[i] > dl
+}' "$_UPS_API_WORK/tree.tsv")
+  [[ "$status" != E$'\t'* ]] || die "${status#E$'\t'}"
+  [[ "$status" == V ]] || die "GitHub tree is truncated or invalid; narrow the repository or use the ZIP/clone path."
   mkdir -p "$_UPS_API_SRC"
-  local -a dirs=()
-  while IFS= read -r path; do
-    dirs+=("$_UPS_API_SRC/$path")
-    if [[ ${#dirs[@]} -ge 256 ]]; then
-      mkdir -p "${dirs[@]}"
-      dirs=()
-    fi
-  done < <(jq -r '.tree[] | select(.type == "tree") | .path' "$_UPS_API_TREE")
-  [[ ${#dirs[@]} -eq 0 ]] || mkdir -p "${dirs[@]}"
-  while IFS=$'\t' read -r path mode; do
-    if [[ -z "$sub_path" || "$path" == "${sub_path%/}/"* ]]; then
-      if [[ "$mode" == 120000 ]]; then
-        [[ "$path" != SKILL.md && "$path" != */SKILL.md ]] || die "SKILL.md must be a regular file: $path"
-        continue
-      fi
-      api_file "$path" "$mode"
-    fi
-  done < <(jq -r --arg plugins "$plugins" '.tree[] | select(.type == "blob" and ((.path | test("(^|/)SKILL\\.md$")) or ($plugins != "" and (.path | test("(^|/)(plugin|mcp|\\.mcp)\\.json$"))))) | [.path, .mode] | @tsv' "$_UPS_API_TREE")
+  : >"$_UPS_API_WORK/fetched.list"
+  IFS=$'\n' read -r -d '' -a dirs <"$_UPS_API_WORK/dirs.list" || true
+  for ((i = 0; i < ${#dirs[@]}; i += 256)); do mkdir -p "${dirs[@]:i:256}"; done
+  api_fetch "${sub_path:+$sub_path/}" 1 "$plugins"
 }
 
 download_api_skill() {
-  local prefix="${1#"$_UPS_API_SRC"}" path mode
+  local prefix="${1#"$_UPS_API_SRC"}"
   prefix="${prefix#/}"
   [[ -z "$prefix" ]] || prefix+="/"
-  while IFS=$'\t' read -r path mode; do
-    if [[ ! -f "$_UPS_API_SRC/$path" && ! -L "$_UPS_API_SRC/$path" ]]; then
-      api_file "$path" "$mode"
-    fi
-  done < <(jq -r --arg prefix "$prefix" '.tree[] | select(.type == "blob" and (.path | startswith($prefix))) | [.path, .mode] | @tsv' "$_UPS_API_TREE")
+  api_fetch "$prefix"
 }
 
 copy_tree() {
@@ -419,26 +466,50 @@ marker_get() {
   marker_dump "$1" | awk -v k="$2" 'index($0, k "\t") == 1 { print substr($0, length(k) + 2); exit }' || true
 }
 
-marker_files() {
-  # $1: marker file. Prints the recorded files, one per line.
-  marker_dump "$1" | awk 'index($0, "files[]\t") == 1 { print substr($0, 9) }' || true
+marker_load() {
+  local dump line key value seen=" " has_kind="" has_source=""
+  _UPS_M_KIND="" _UPS_M_SOURCE="" _UPS_M_TYPE="" _UPS_M_REF="" _UPS_M_PATH="" _UPS_M_SHA="" _UPS_M_RELEASE="" _UPS_M_INSTALLED="" _UPS_M_VALID=""
+  _UPS_M_FILES=()
+  dump=$(marker_dump "$1") || return 1
+  while IFS= read -r line; do
+    key="${line%%$'\t'*}"
+    value="${line#*$'\t'}"
+    case "$key" in
+      "files[]") _UPS_M_FILES+=("$value"); continue ;;
+      kind) [[ -z "$value" ]] || has_kind=1 ;;
+      source) [[ -z "$value" ]] || has_source=1 ;;
+      type|ref|path|sha|release|installed) ;;
+      *) continue ;;
+    esac
+    [[ "$seen" != *" $key "* ]] || continue
+    seen+="$key "
+    case "$key" in
+      kind) _UPS_M_KIND="$value" ;;
+      source) _UPS_M_SOURCE="$value" ;;
+      type) _UPS_M_TYPE="$value" ;;
+      ref) _UPS_M_REF="$value" ;;
+      path) _UPS_M_PATH="$value" ;;
+      sha) _UPS_M_SHA="$value" ;;
+      release) _UPS_M_RELEASE="$value" ;;
+      installed) _UPS_M_INSTALLED="$value" ;;
+    esac
+  done <<<"$dump"
+  [[ -z "$has_kind" || -z "$has_source" ]] || _UPS_M_VALID=1
 }
 
 marker_valid() {
   # A marker is usable when it parses and names its kind and source.
-  local dump
-  dump=$(marker_dump "$1") || return 1
-  printf '%s\n' "$dump" | grep -q $'^kind\t.' && printf '%s\n' "$dump" | grep -q $'^source\t.'
+  marker_load "$1" && [[ -n "$_UPS_M_VALID" ]]
 }
 
 marker_label() {
   # $1: skill dir. Prints e.g. "owner/repo@1fd7a31", "clawhub:slug@1.0.0" or "-".
   local m="$1/$MARKER_FILE" kind source sha release
   marker_valid "$m" || { printf -- '-'; return 0; }
-  kind=$(marker_get "$m" kind)
-  source=$(marker_get "$m" source)
-  sha=$(marker_get "$m" sha)
-  release=$(marker_get "$m" release)
+  kind="$_UPS_M_KIND"
+  source="$_UPS_M_SOURCE"
+  sha="$_UPS_M_SHA"
+  release="$_UPS_M_RELEASE"
   if [[ "$kind" == github ]]; then
     printf '%s%s' "$source" "${sha:+@${sha:0:7}}"
   else
@@ -456,30 +527,54 @@ json_str() {
   printf '"%s"' "$s"
 }
 
+json_field() {
+  printf '  "%s": ' "$1"
+  json_str "$2"
+  printf ',\n'
+}
+
 write_marker() {
   # $1: skill dir, $2: kind, $3: source, $4: skill name, $5: ref, $6: path,
   # $7: sha, $8: release, $9: file listing the installed files
   local dir="$1" kind="$2" source="$3" skill="$4" ref="$5" path="$6" sha="$7" release="$8" files="$9" type="${10:-}"
-  local tmp="$dir/$MARKER_FILE.tmp" installed="" sep="" f
+  local tmp="$dir/$MARKER_FILE.tmp" installed=""
   installed=$(date -u +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null) || installed=""
   {
+    printf '{\n'
+    json_field kind "$kind"
+    json_field source "$source"
     if [[ "$type" == plugin ]]; then
-      printf '{\n  "kind": %s,\n  "source": %s,\n  "type": "plugin",\n  "plugin": %s,\n' "$(json_str "$kind")" "$(json_str "$source")" "$(json_str "$skill")"
+      printf '  "type": "plugin",\n'
+      json_field plugin "$skill"
     else
-      printf '{\n  "kind": %s,\n  "source": %s,\n  "skill": %s,\n' "$(json_str "$kind")" "$(json_str "$source")" "$(json_str "$skill")"
+      json_field skill "$skill"
     fi
-    [[ -z "$ref" ]] || printf '  "ref": %s,\n' "$(json_str "$ref")"
-    [[ "$kind" != github ]] || printf '  "path": %s,\n' "$(json_str "$path")"
-    [[ -z "$sha" ]] || printf '  "sha": %s,\n' "$(json_str "$sha")"
-    [[ -z "$release" ]] || printf '  "release": %s,\n' "$(json_str "$release")"
+    [[ -z "$ref" ]] || json_field ref "$ref"
+    [[ "$kind" != github ]] || json_field path "$path"
+    [[ -z "$sha" ]] || json_field sha "$sha"
+    [[ -z "$release" ]] || json_field release "$release"
     printf '  "version": %s,\n' "$MARKER_VERSION"
-    [[ -z "$installed" ]] || printf '  "installed": %s,\n' "$(json_str "$installed")"
+    [[ -z "$installed" ]] || json_field installed "$installed"
     printf '  "files": ['
-    while IFS= read -r f; do
-      printf '%s\n    %s' "$sep" "$(json_str "$f")"
-      sep=","
-    done <"$files"
-    if [[ -n "$sep" ]]; then printf '\n  ]\n}\n'; else printf ']\n}\n'; fi
+    awk '
+{
+  s = $0
+  if (s ~ /[\\"\t\r]/) {
+    t = ""
+    for (i = 1; i <= length(s); i++) {
+      c = substr(s, i, 1)
+      if (c == "\\") t = t "\\\\"
+      else if (c == "\"") t = t "\\\""
+      else if (c == "\t") t = t "\\t"
+      else if (c == "\r") t = t "\\r"
+      else t = t c
+    }
+    s = t
+  }
+  printf "%s\n    \"%s\"", sep, s
+  sep = ","
+}
+END { if (sep != "") printf "\n  ]\n}\n"; else printf "]\n}\n" }' "$files"
   } >"$tmp" || return 1
   # The SLICC kernel's mv refuses to replace an existing file ("are the same
   # file"), so remove the old marker first.
@@ -550,20 +645,26 @@ apply_skill_modes() {
   # update), whatever the umask, such as the 077 sudo keeps from a user.
   local dir="$1" mask=$((8#$2)) rel sub
   local dmode fmode xmode
-  dmode=$(printf '%o' $((8#777 & ~mask)))
-  fmode=$(printf '%o' $((8#666 & ~mask)))
-  xmode=$(printf '%o' $((8#777 & ~mask)))
-  chmod "$dmode" "$dir"
+  printf -v dmode '%o' $((8#777 & ~mask))
+  printf -v fmode '%o' $((8#666 & ~mask))
+  printf -v xmode '%o' $((8#777 & ~mask))
+  local -a dirs=("$dir") execs=() plain=()
+  local last="" i
   while IFS= read -r rel; do
     sub="$rel"
     while [[ "$sub" == */* ]]; do
       sub="${sub%/*}"
-      [[ -d "$dir/$sub" && ! -L "$dir/$sub" ]] && chmod "$dmode" "$dir/$sub"
+      [[ "$last" != "$sub" && "$last" != "$sub"/* ]] || break
+      [[ -d "$dir/$sub" && ! -L "$dir/$sub" ]] && dirs+=("$dir/$sub")
     done
+    [[ "$rel" != */* ]] || last="${rel%/*}"
     [[ -f "$dir/$rel" && ! -L "$dir/$rel" ]] || continue
-    if [[ -x "$dir/$rel" ]]; then chmod "$xmode" "$dir/$rel"; else chmod "$fmode" "$dir/$rel"; fi
+    if [[ -x "$dir/$rel" ]]; then execs+=("$dir/$rel"); else plain+=("$dir/$rel"); fi
   done <"$3"
-  [[ ! -f "$dir/$MARKER_FILE" ]] || chmod "$fmode" "$dir/$MARKER_FILE"
+  [[ ! -f "$dir/$MARKER_FILE" ]] || plain+=("$dir/$MARKER_FILE")
+  for ((i = 0; i < ${#dirs[@]}; i += 256)); do chmod "$dmode" "${dirs[@]:i:256}"; done
+  for ((i = 0; i < ${#execs[@]}; i += 256)); do chmod "$xmode" "${execs[@]:i:256}"; done
+  for ((i = 0; i < ${#plain[@]}; i += 256)); do chmod "$fmode" "${plain[@]:i:256}"; done
 }
 
 place_skill() {
@@ -592,7 +693,8 @@ place_skill() {
   if [[ -d "$target" ]]; then
     if marker_valid "$target/$MARKER_FILE"; then
       local was=skill
-      [[ "$(marker_get "$target/$MARKER_FILE" type)" != plugin ]] || was=plugin
+      local -a old_files=(${_UPS_M_FILES[@]+"${_UPS_M_FILES[@]}"})
+      [[ "$_UPS_M_TYPE" != plugin ]] || was=plugin
       if [[ "$was" != "$kind" ]]; then
         log "${prefix}Skipped $kind: $name ($target holds an installed $was; remove it or install to another --dest)"
         rm -f "$new_list"
@@ -610,7 +712,7 @@ place_skill() {
           rm -f "$stage/$rel"
         fi
       done <"$new_list"
-      while IFS= read -r rel; do
+      for rel in ${old_files[@]+"${old_files[@]}"}; do
         if grep -Fxq -- "$rel" "$new_list" || kept_dotfile "$rel" "$plugin" || ! safe_skill_path "$rel" "$target"; then
           continue
         fi
@@ -619,7 +721,7 @@ place_skill() {
           log "${prefix}  removed $rel (dropped upstream)"
           prune_empty_parents "$target" "$rel"
         fi
-      done < <(marker_files "$target/$MARKER_FILE")
+      done
       src="$stage"
     elif [[ -n "$force" ]]; then
       log "${prefix}Overwriting existing $kind: $name"
@@ -644,24 +746,7 @@ finish_skill() {
 }
 
 discover_skill_files() {
-  # $1: directory to search
-  # Outputs: skill_name|skill_path pairs, one per line
-  local search_dir="$1"
-
-  while IFS= read -r -d '' skill_file; do
-    local skill_dir skill_name name="" description=""
-    skill_dir=$(dirname "$skill_file")
-    skill_name=$(basename "$skill_dir")
-
-    # Try to extract name from YAML frontmatter
-    if head -n 1 "$skill_file" | grep -q "^---$"; then
-      name=$(extract_frontmatter_field "$skill_file" "name")
-      description=$(extract_frontmatter_field "$skill_file" "description")
-    fi
-
-    # Output: skill_name|skill_path|description
-    printf '%s|%s|%s\n' "${name:-$skill_name}" "$skill_file" "$description"
-  done < <(find "$search_dir" -type f -name 'SKILL.md' -print0)
+  find "$1" -type f -name 'SKILL.md' -exec awk -v mode=discover "$FRONTMATTER_AWK" {} + || true
 }
 
 list_skills() {
@@ -856,7 +941,7 @@ END {
 mcp_servers() {
   local flat
   flat=$(json_flat "$1") || return 0
-  printf '%s\n' "$flat" | awk -F '\t' -v SEP="$(printf '\034')" '
+  awk -F '\t' -v SEP=$'\034' '
 $0 != "" {
   p = $1; v = substr($0, length(p) + 2)
   c++; path[c] = p; value[c] = v
@@ -882,7 +967,7 @@ END {
     if (name in type) d = d " (" type[name] ")"
     print name "\t" d
   }
-}'
+}' <<<"$flat"
 }
 
 valid_plugin_name() {
@@ -890,19 +975,25 @@ valid_plugin_name() {
   [[ ${#n} -ge 1 && ${#n} -le 64 && "$n" =~ $re && "$n" != *--* && "$n" != *..* ]]
 }
 
-plugin_manifest() {
+find_plugin_manifest() {
   local d
+  _UPS_MANIFEST=""
   if [[ -f "$1/plugin.json" && ! -L "$1/plugin.json" ]]; then
-    printf '%s' "$1/plugin.json"
+    _UPS_MANIFEST="$1/plugin.json"
     return 0
   fi
   for d in .claude-plugin .grok-plugin .cursor-plugin; do
     if [[ -f "$1/$d/plugin.json" && ! -L "$1/$d/plugin.json" && ! -L "$1/$d" ]]; then
-      printf '%s' "$1/$d/plugin.json"
+      _UPS_MANIFEST="$1/$d/plugin.json"
       return 0
     fi
   done
   return 1
+}
+
+plugin_manifest() {
+  find_plugin_manifest "$1" || return 1
+  printf '%s' "$_UPS_MANIFEST"
 }
 
 plugin_mcp_file() {
@@ -925,11 +1016,13 @@ plugin_name() {
     [[ -z "$strict" ]] || die "Invalid plugin manifest $label: not a JSON object. Use --no-plugin to install only its skills."
     return 1
   fi
-  if ! grep -q $'^name\t' <<<"$flat"; then
+  flat=$'\n'"$flat"
+  if [[ "$flat" != *$'\n'name$'\t'* ]]; then
     [[ -z "$strict" ]] || die "Invalid plugin manifest $label: it has no \"name\". Use --no-plugin to install only its skills."
     return 1
   fi
-  name=$(awk -F '\t' '$1 == "name" { print substr($0, 6); exit }' <<<"$flat")
+  name="${flat#*$'\n'name$'\t'}"
+  name="${name%%$'\n'*}"
   if ! valid_plugin_name "$name"; then
     die "Invalid plugin name \"${name//[[:cntrl:]]/?}\" in $label: a plugin name is 1-64 characters of a-z, 0-9, '-' and '.', starts and ends with a letter or digit, and has no '--' or '..' (Agent Plugins 5.5). Use --no-plugin to install only its skills."
   fi
@@ -939,11 +1032,16 @@ plugin_name() {
 discover_plugins() {
   local search_dir="$1" f parent root manifest strict r other nested
   local -a roots=() kept=()
-  if manifest=$(plugin_manifest "$search_dir"); then
+  if find_plugin_manifest "$search_dir"; then
+    manifest="$_UPS_MANIFEST"
     plugin_name "$manifest" 1 "${manifest#"$_UPS_SRC_ROOT"/}"
     printf '%s\t%s\t%s\n' "$_UPS_PLUGIN_NAME" "$search_dir" "$manifest"
     return 0
   fi
+  local found="$_UPS_TMPDIR/manifests.list" seen=$'\034' sep=$'\034' rest
+  local -a v_names=() v_manifests=() buckets=()
+  local i d max=0 slashes
+  find "$search_dir" \( -name .git -o -name node_modules \) -prune -o -type f -name plugin.json -print0 >"$found" 2>/dev/null || true
   while IFS= read -r -d '' f; do
     parent="${f%/*}"
     case "${parent##*/}" in
@@ -951,29 +1049,29 @@ discover_plugins() {
       .*-plugin) continue ;;
       *) root="$parent" ;;
     esac
-    roots+=("$root")
-  done < <(find "$search_dir" \( -name .git -o -name node_modules \) -prune -o -type f -name plugin.json -print0 2>/dev/null)
-  [[ ${#roots[@]} -gt 0 ]] || return 0
-  local -a v_names=() v_manifests=() depths=() ordered=()
-  local i d max=0 slashes
-  for r in "${roots[@]}"; do
-    slashes="${r//[!\/]/}"
-    depths+=("${#slashes}")
-    [[ ${#slashes} -le $max ]] || max=${#slashes}
-  done
+    [[ "$seen" != *"$sep$root$sep"* ]] || continue
+    seen+="$root$sep"
+    slashes="${root//[!\/]/}"
+    d=${#slashes}
+    buckets[d]="${buckets[d]:-}$root$sep"
+    [[ $d -le $max ]] || max=$d
+  done <"$found"
   for ((d = 0; d <= max; d++)); do
-    for ((i = 0; i < ${#roots[@]}; i++)); do
-      [[ "${depths[$i]}" -ne $d ]] || ordered+=("${roots[$i]}")
+    rest="${buckets[d]:-}"
+    while [[ -n "$rest" ]]; do
+      roots+=("${rest%%"$sep"*}")
+      rest="${rest#*"$sep"}"
     done
   done
-  roots=("${ordered[@]}")
+  [[ ${#roots[@]} -gt 0 ]] || return 0
   for r in "${roots[@]}"; do
     nested=""
     for other in ${kept[@]+"${kept[@]}"}; do
       if [[ "$r" == "$other" || "$r" == "$other"/* ]]; then nested=1; break; fi
     done
     [[ -z "$nested" ]] || continue
-    manifest=$(plugin_manifest "$r") || continue
+    find_plugin_manifest "$r" || continue
+    manifest="$_UPS_MANIFEST"
     strict=""
     [[ "$manifest" == "$r/plugin.json" ]] || strict=1
     plugin_name "$manifest" "$strict" "${manifest#"$_UPS_SRC_ROOT"/}" || continue
@@ -999,34 +1097,66 @@ sorted_lines() {
 }
 
 outside_plugins() {
-  local plugins="$1" name path description root inside
-  while IFS='|' read -r name path description; do
-    inside=""
-    while IFS=$'\t' read -r _ root _; do
-      if [[ "$path" == "$root"/* ]]; then inside=1; break; fi
-    done <"$plugins"
-    [[ -n "$inside" ]] || printf '%s|%s|%s\n' "$name" "$path" "$description"
+  awk -v plugins="$1" '
+BEGIN {
+  while ((getline l < plugins) > 0) {
+    split(l, f, "\t")
+    roots[++n] = f[2] "/"
+  }
+  close(plugins)
+}
+{
+  line = $0
+  i = index(line, "|")
+  if (i == 0) { name = line; path = ""; desc = "" }
+  else {
+    name = substr(line, 1, i - 1)
+    rest = substr(line, i + 1)
+    j = index(rest, "|")
+    if (j == 0) { path = rest; desc = "" }
+    else {
+      path = substr(rest, 1, j - 1)
+      desc = substr(rest, j + 1)
+      if (desc != "" && index(desc, "|") == length(desc)) desc = substr(desc, 1, length(desc) - 1)
+    }
+  }
+  for (k = 1; k <= n; k++) if (index(path, roots[k]) == 1) next
+  printf "%s|%s|%s\n", name, path, desc
+}'
+}
+
+print_plugin_skills() {
+  local sname spath sdesc any=""
+  while IFS='|' read -r sname spath sdesc; do
+    [[ -n "$any" ]] || echo "  Skills:"
+    any=1
+    printf '    %s (%s)\n' "$sname" "${spath#"$1"/}"
   done
+  [[ -n "$any" ]] || echo "  Skills: none"
 }
 
 describe_plugin() {
-  local name="$1" root="$2" manifest="$3" base="$4" body_only="${5:-}"
+  local name="$1" root="$2" manifest="$3" base="$4" body_only="${5:-}" skills="${6:-}"
   local bold='\033[1m' cyan='\033[36m' reset='\033[0m'
-  local description mcp sname spath sdesc server desc any
-  description=$(marker_get "$manifest" description)
+  local description="" mcp server desc any dump
+  if dump=$(marker_dump "$manifest"); then
+    dump=$'\n'"$dump"
+    if [[ "$dump" == *$'\n'description$'\t'* ]]; then
+      description="${dump#*$'\n'description$'\t'}"
+      description="${description%%$'\n'*}"
+    fi
+  fi
   if [[ -n "$body_only" ]]; then
     [[ -z "$description" ]] || echo "Description: $description"
   else
     printf "${bold}%s${reset} ${cyan}(%s)${reset}\n" "$name" "${manifest#"$base"/}"
     [[ -z "$description" ]] || echo "$description"
   fi
-  any=""
-  while IFS='|' read -r sname spath sdesc; do
-    [[ -n "$any" ]] || echo "  Skills:"
-    any=1
-    printf '    %s (%s)\n' "$sname" "${spath#"$root"/}"
-  done < <(discover_skill_files "$root" | sorted_lines)
-  [[ -n "$any" ]] || echo "  Skills: none"
+  if [[ -n "$skills" ]]; then
+    print_plugin_skills "$root" <"$skills"
+  else
+    discover_skill_files "$root" | sorted_lines | print_plugin_skills "$root"
+  fi
   any=""
   if mcp=$(plugin_mcp_file "$root" "$manifest"); then
     while IFS=$'\t' read -r server desc; do
@@ -1046,10 +1176,32 @@ list_plugins() {
   echo "Available plugins in repository:"
   echo "================================"
   echo ""
+  local split="" index=0
+  if [[ -n "${5:-}" ]]; then
+    split="$_UPS_TMPDIR/plugin-skills"
+    sorted_lines <"$5" | awk -v plugins="$plugins" -v out="$split" '
+BEGIN {
+  while ((getline l < plugins) > 0) {
+    split(l, f, "\t")
+    roots[++n] = f[2] "/"
+    printf "" > (out "." n)
+    close(out "." n)
+  }
+  close(plugins)
+}
+{
+  i = index($0, "|")
+  rest = i ? substr($0, i + 1) : ""
+  j = index(rest, "|")
+  path = j ? substr(rest, 1, j - 1) : rest
+  for (k = 1; k <= n; k++) if (index(path, roots[k]) == 1) { print >> (out "." k); close(out "." k) }
+}'
+  fi
   while IFS=$'\t' read -r name root manifest; do
     count=$((count + 1))
+    index=$((index + 1))
     [[ -n "$first" ]] || first="$name"
-    describe_plugin "$name" "$root" "$manifest" "$search_dir"
+    describe_plugin "$name" "$root" "$manifest" "$search_dir" "" "${split:+$split.$index}"
     echo ""
   done <"$plugins"
   echo "Found $count plugin(s)"
@@ -1111,10 +1263,10 @@ is_plugin_dir() {
   local m="$1/$MARKER_FILE"
   [[ -d "$1" ]] || return 1
   if marker_valid "$m"; then
-    [[ "$(marker_get "$m" type)" == plugin ]]
+    [[ "$_UPS_M_TYPE" == plugin ]]
     return
   fi
-  [[ ! -f "$1/SKILL.md" ]] && plugin_manifest "$1" >/dev/null
+  [[ ! -f "$1/SKILL.md" ]] && find_plugin_manifest "$1"
 }
 
 plugin_dir_entries() {
@@ -1193,10 +1345,7 @@ list_local_skills() {
         continue
       fi
 
-      # Try to extract name from YAML frontmatter
-      if head -n 1 "$skill_file" | grep -q "^---$"; then
-        name=$(extract_frontmatter_field "$skill_file" "name")
-      fi
+      name=$(extract_frontmatter_field "$skill_file" "name")
 
       # Use directory name as a display path
       local display_path
@@ -1333,199 +1482,184 @@ skill_source_label() {
   esac
 }
 
-extract_frontmatter_field() {
-  # Extract a scalar field value from YAML frontmatter, handling all YAML
-  # scalar styles: plain, single-quoted, double-quoted, folded (>), and
-  # literal (|) block scalars with chomping indicators.
-  # $1: file path, $2: field name
-  local file="$1" field="$2"
-  if head -n 1 "$file" | grep -q "^---$"; then
-    awk -v field="$field" '
-BEGIN { state = "search"; value = ""; bi = 0; bt = ""; chomp = "clip"; printed = 0 }
-
-function emit() {
-  if (printed) return
-  printed = 1
-  # Apply chomping and print
-  if (bt != "") {
-    if (chomp == "strip") {
-      sub(/\n+$/, "", value)
-    } else if (chomp == "keep") {
-      # Preserve trailing blank lines
-      value = value trailing
+FRONTMATTER_AWK='
+function fm_get(file, field,   state, value, bi, bt, chomp, trailing, pat, rest, ind, i, c, s, result, found_end, nc, line, l2, actual_indent, content, last) {
+  state = "search"; value = ""; bi = 0; bt = ""; chomp = "clip"; trailing = ""
+  pat = "^" field ":"
+  while ((getline line < file) > 0) {
+    if (line ~ /^---$/) {
+      if (state == "search") continue
+      break
     }
-    # clip (default): strip trailing newlines; we omit the single \n for display
+    if (state == "search") {
+      if (line !~ pat) continue
+      rest = line
+      sub(pat, "", rest)
+      if (rest != "" && substr(rest, 1, 1) != " ") continue
+      sub(/^ /, "", rest)
+      if (rest == "") { state = "done"; continue }
+      if (rest ~ /^[>|]/) {
+        bt = (substr(rest, 1, 1) == ">") ? "folded" : "literal"
+        ind = substr(rest, 2)
+        sub(/ +#.*$/, "", ind)
+        chomp = "clip"
+        bi = 0
+        for (i = 1; i <= length(ind); i++) {
+          c = substr(ind, i, 1)
+          if (c == "-") chomp = "strip"
+          else if (c == "+") chomp = "keep"
+          else if (c+0 >= 1 && c+0 <= 9) bi = c+0
+        }
+        state = "block"
+        continue
+      }
+      if (substr(rest, 1, 1) == "\"") {
+        s = substr(rest, 2)
+        result = ""
+        found_end = 0
+        while (!found_end) {
+          for (i = 1; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            if (c == "\\") {
+              nc = substr(s, i+1, 1)
+              if (nc == "n") result = result "\n"
+              else if (nc == "t") result = result "\t"
+              else if (nc == "\\") result = result "\\"
+              else if (nc == "\"") result = result "\""
+              else result = result nc
+              i++
+            } else if (c == "\"") {
+              found_end = 1
+              break
+            } else {
+              result = result c
+            }
+          }
+          if (!found_end) {
+            if ((getline s < file) <= 0) break
+            result = result " "
+          }
+        }
+        value = result
+        state = "quoted"
+        break
+      }
+      if (substr(rest, 1, 1) == "\047") {
+        s = substr(rest, 2)
+        result = ""
+        found_end = 0
+        while (!found_end) {
+          for (i = 1; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            if (c == "\047") {
+              if (substr(s, i+1, 1) == "\047") {
+                result = result "\047"
+                i++
+              } else {
+                found_end = 1
+                break
+              }
+            } else {
+              result = result c
+            }
+          }
+          if (!found_end) {
+            if ((getline s < file) <= 0) break
+            result = result " "
+          }
+        }
+        value = result
+        state = "quoted"
+        break
+      }
+      sub(/ +#.*$/, "", rest)
+      value = rest
+      state = "plain"
+      continue
+    }
+    if (state == "plain") {
+      if (line !~ /^[ \t]/) break
+      l2 = line
+      sub(/^[ \t]+/, "", l2)
+      if (l2 ~ /^[a-zA-Z_][a-zA-Z0-9_-]*:( |$)/) break
+      sub(/ +#.*$/, "", l2)
+      if (value != "") value = value " "
+      value = value l2
+      continue
+    }
+    if (state == "block") {
+      if (line ~ /^[ \t]*$/) {
+        if (bi > 0 || value != "") trailing = trailing "\n"
+        continue
+      }
+      match(line, /^ */)
+      actual_indent = RLENGTH
+      if (bi == 0) {
+        if (actual_indent == 0) break
+        bi = actual_indent
+      }
+      if (actual_indent < bi) break
+      content = substr(line, bi + 1)
+      if (trailing != "") {
+        value = value trailing
+        trailing = ""
+      }
+      if (value == "") {
+        value = content
+      } else if (bt == "folded") {
+        last = substr(value, length(value))
+        if (last == "\n") value = value content
+        else value = value " " content
+      } else {
+        value = value "\n" content
+      }
+    }
+  }
+  close(file)
+  if (bt != "") {
+    if (chomp == "strip") sub(/\n+$/, "", value)
+    else if (chomp == "keep") value = value trailing
     if (chomp != "keep") sub(/\n+$/, "", value)
   }
-  print value
+  sub(/\n+$/, "", value)
+  return value
 }
-
-/^---$/ {
-  if (state == "search") { next }
-  # Second --- ends frontmatter
-  if (state != "search") { emit(); exit }
+function fm_start(file,   line, ok) {
+  ok = 0
+  if ((getline line < file) > 0 && line == "---") ok = 1
+  close(file)
+  return ok
 }
-
-state == "search" {
-  # Match field: at start of line
-  pat = "^" field ":"
-  if ($0 !~ pat) next
-  rest = $0
-  sub(pat, "", rest)
-  # YAML requires space or EOL after colon for a mapping value
-  if (rest != "" && substr(rest, 1, 1) != " ") next
-  sub(/^ /, "", rest)
-
-  # Empty value after colon
-  if (rest == "") { state = "done"; next }
-
-  # Block scalar indicator: > or | with optional chomp/indent indicators
-  if (rest ~ /^[>|]/) {
-    bt = (substr(rest, 1, 1) == ">") ? "folded" : "literal"
-    ind = substr(rest, 2)
-    sub(/ +#.*$/, "", ind)  # strip trailing comment
-    chomp = "clip"
-    bi = 0
-    for (i = 1; i <= length(ind); i++) {
-      c = substr(ind, i, 1)
-      if (c == "-") chomp = "strip"
-      else if (c == "+") chomp = "keep"
-      else if (c+0 >= 1 && c+0 <= 9) bi = c+0
+BEGIN {
+  for (a = 1; a < ARGC; a++) {
+    f = ARGV[a]
+    if (mode == "field") {
+      if (fm_start(f)) print fm_get(f, field)
+      continue
     }
-    state = "block"
-    next
-  }
-
-  # Double-quoted scalar
-  if (substr(rest, 1, 1) == "\"") {
-    s = substr(rest, 2)
-    result = ""
-    found_end = 0
-    while (!found_end) {
-      for (i = 1; i <= length(s); i++) {
-        c = substr(s, i, 1)
-        if (c == "\\") {
-          nc = substr(s, i+1, 1)
-          if (nc == "n") result = result "\n"
-          else if (nc == "t") result = result "\t"
-          else if (nc == "\\") result = result "\\"
-          else if (nc == "\"") result = result "\""
-          else result = result nc
-          i++
-        } else if (c == "\"") {
-          found_end = 1
-          break
-        } else {
-          result = result c
-        }
-      }
-      if (!found_end) {
-        if ((getline s) <= 0) break
-        result = result " "
-      }
+    name = ""
+    desc = ""
+    if (fm_start(f)) {
+      name = fm_get(f, "name")
+      desc = fm_get(f, "description")
+      gsub(/\n/, " ", name)
+      gsub(/\n/, " ", desc)
     }
-    value = result
-    emit()
-    exit
-  }
-
-  # Single-quoted scalar
-  if (substr(rest, 1, 1) == "\047") {
-    s = substr(rest, 2)
-    result = ""
-    found_end = 0
-    while (!found_end) {
-      for (i = 1; i <= length(s); i++) {
-        c = substr(s, i, 1)
-        if (c == "\047") {
-          if (substr(s, i+1, 1) == "\047") {
-            result = result "\047"
-            i++
-          } else {
-            found_end = 1
-            break
-          }
-        } else {
-          result = result c
-        }
+    if (name == "") {
+      d = "."
+      if (index(f, "/") > 0) {
+        d = f
+        sub(/\/[^\/]*$/, "", d)
+        sub(/.*\//, "", d)
       }
-      if (!found_end) {
-        if ((getline s) <= 0) break
-        result = result " "
-      }
+      name = d
     }
-    value = result
-    emit()
-    exit
+    printf "%s|%s|%s\n", name, f, desc
   }
+}'
 
-  # Plain scalar – remove inline comment (" #" not inside the value)
-  sub(/ +#.*$/, "", rest)
-  value = rest
-  state = "plain"
-  next
-}
-
-state == "plain" {
-  # Continuation: must be indented AND not look like a new key or end marker
-  if (/^[ \t]/ && !/^---$/) {
-    line = $0; sub(/^[ \t]+/, "", line)
-    # Stop if this is a new mapping key at any indent
-    if (line ~ /^[a-zA-Z_][a-zA-Z0-9_-]*:( |$)/) { emit(); exit }
-    sub(/ +#.*$/, "", line)
-    if (value != "") value = value " "
-    value = value line
-  } else {
-    emit(); exit
-  }
-  next
-}
-
-state == "block" {
-  # Empty lines within a block
-  if (/^[ \t]*$/) {
-    if (bi > 0 || value != "") {
-      # Track trailing empties
-      trailing = trailing "\n"
-    }
-    next
-  }
-  # Determine indentation of this line
-  match($0, /^ */)
-  actual_indent = RLENGTH
-  # First content line sets block indent if not explicit
-  if (bi == 0) {
-    if (actual_indent == 0) { emit(); exit }
-    bi = actual_indent
-  }
-  if (actual_indent < bi) {
-    # Less indented → end of block
-    emit(); exit
-  }
-  content = substr($0, bi + 1)
-  # Flush pending empty lines
-  if (trailing != "") {
-    value = value trailing
-    trailing = ""
-  }
-  if (value == "") {
-    value = content
-  } else if (bt == "folded") {
-    # Folded: single newline → space; double+ newline preserved above
-    last = substr(value, length(value))
-    if (last == "\n") value = value content
-    else value = value " " content
-  } else {
-    value = value "\n" content
-  }
-  next
-}
-
-END {
-  if (state != "search" && state != "done") emit()
-}
-    ' "$file"
-  fi
+extract_frontmatter_field() {
+  awk -v mode=field -v field="$2" "$FRONTMATTER_AWK" "$1"
 }
 
 cmd_info() {
@@ -1603,13 +1737,13 @@ marker_info() {
   local marker="$1/$MARKER_FILE"
   if marker_valid "$marker"; then
     local kind m_source m_path m_ref m_sha m_release m_installed
-    kind=$(marker_get "$marker" kind)
-    m_source=$(marker_get "$marker" source)
-    m_path=$(marker_get "$marker" path)
-    m_ref=$(marker_get "$marker" ref)
-    m_sha=$(marker_get "$marker" sha)
-    m_release=$(marker_get "$marker" release)
-    m_installed=$(marker_get "$marker" installed)
+    kind="$_UPS_M_KIND"
+    m_source="$_UPS_M_SOURCE"
+    m_path="$_UPS_M_PATH"
+    m_ref="$_UPS_M_REF"
+    m_sha="$_UPS_M_SHA"
+    m_release="$_UPS_M_RELEASE"
+    m_installed="$_UPS_M_INSTALLED"
     echo "Installed from: ${kind}:${m_source}"
     [[ -z "$m_path" ]] || echo "Upstream path: $m_path"
     [[ -z "$m_ref" ]] || echo "Ref: $m_ref"
@@ -2214,13 +2348,15 @@ skill_status() {
   # touching that path as of the installed sha. Commits elsewhere in the repo
   # do not make a skill outdated.
   local m="$1/$MARKER_FILE" kind source ref path sha release latest state
-  kind=$(marker_get "$m" kind)
-  source=$(marker_get "$m" source)
+  marker_load "$m" || true
+  kind="$_UPS_M_KIND"
+  source="$_UPS_M_SOURCE"
+  ref="$_UPS_M_REF"
+  path="$_UPS_M_PATH"
+  sha="$_UPS_M_SHA"
+  release="$_UPS_M_RELEASE"
   case "$kind" in
     github)
-      ref=$(marker_get "$m" ref)
-      path=$(marker_get "$m" path)
-      sha=$(marker_get "$m" sha)
       github_path_commit "$source" "$ref" "$path" || handle_github_error "$_GITHUB_CURL_STATUS" "$_GITHUB_CURL_BODY"
       latest="$_UPS_PATH_COMMIT"
       if [[ -z "$sha" ]]; then
@@ -2237,7 +2373,6 @@ skill_status() {
       printf '%s\t%s\t%s\t%s\n' "$state" "${sha:0:7}" "${latest:0:7}" "$source"
       ;;
     clawhub)
-      release=$(marker_get "$m" release)
       local owner="" slug="$source" body status tmp
       if [[ "$source" == */* ]]; then owner="${source%%/*}"; slug="${source##*/}"; fi
       tmp=$(mktemp)
@@ -2281,10 +2416,11 @@ install_dir_entries() {
 marker_files_present() {
   # True when every file the marker lists is still on disk.
   local rel any=""
-  while IFS= read -r rel; do
+  marker_load "$1/$MARKER_FILE" || true
+  for rel in ${_UPS_M_FILES[@]+"${_UPS_M_FILES[@]}"}; do
     any=1
     [[ -e "$1/$rel" || -L "$1/$rel" ]] || return 1
-  done < <(marker_files "$1/$MARKER_FILE")
+  done
   [[ -n "$any" ]]
 }
 
@@ -2354,12 +2490,13 @@ update_one() {
   local m="$dir/$MARKER_FILE" name dest kind source ref path sha status type
   name=$(basename "$dir")
   dest=$(dirname "$dir")
-  kind=$(marker_get "$m" kind)
-  type=$(marker_get "$m" type)
-  source=$(marker_get "$m" source)
-  ref=$(marker_get "$m" ref)
-  path=$(marker_get "$m" path)
-  sha=$(marker_get "$m" sha)
+  marker_load "$m" || true
+  kind="$_UPS_M_KIND"
+  type="$_UPS_M_TYPE"
+  source="$_UPS_M_SOURCE"
+  ref="$_UPS_M_REF"
+  path="$_UPS_M_PATH"
+  sha="$_UPS_M_SHA"
 
   case "$kind" in
     github|clawhub) ;;
@@ -2389,19 +2526,31 @@ update_one() {
   fi
   log "Updating $name from $source${path:+ ($path)}${ref:+, ref $ref}${sha:+, installed ${sha:0:7}}"
 
-  # ZIP/clone downloads hold the whole repository: share them between skills
-  # from the same repo and ref. REST downloads are per skill path.
-  local work="$_UPS_TMPDIR/fetch-$idx"
-  if ! use_api_download; then
-    local key
-    key=$(printf '%s' "$source@$ref" | tr -c 'A-Za-z0-9' '_')
-    work="$_UPS_TMPDIR/cache-$key"
+  local work key="$source@$ref" plugins="" line index=0
+  [[ "$type" != plugin ]] || plugins=1
+  if [[ -f "$_UPS_TMPDIR/cache.keys" ]]; then
+    while IFS= read -r line; do
+      index=$((index + 1))
+      [[ "$line" != "$key" ]] || break
+    done <"$_UPS_TMPDIR/cache.keys"
+    [[ "$line" == "$key" ]] || index=0
   fi
+  if [[ $index -eq 0 ]]; then
+    printf '%s\n' "$key" >>"$_UPS_TMPDIR/cache.keys"
+    index=$(wc -l <"$_UPS_TMPDIR/cache.keys")
+    index=$((index))
+  fi
+  work="$_UPS_TMPDIR/cache-$index"
   if [[ -f "$work/sha" && -d "$work/src" ]]; then
     _UPS_SRC_REPO="$source" _UPS_SRC_ROOT="$work/src" _UPS_API_TREE=""
-    _UPS_SRC_SHA=$(cat "$work/sha")
+    _UPS_SRC_SHA=""
+    read -r _UPS_SRC_SHA <"$work/sha" || true
+    if [[ -f "$work/tree.tsv" ]]; then
+      _UPS_API_REPO="$source" _UPS_API_SRC="$work/src" _UPS_API_WORK="$work" _UPS_API_TREE="$work/tree.json" _UPS_API_SHA="$_UPS_SRC_SHA"
+      api_fetch "${path:+$path/}" 1 "$plugins"
+    fi
   else
-    fetch_github_source "$source" "$ref" "$path" "$work" "$([[ "$type" != plugin ]] || printf 1)"
+    fetch_github_source "$source" "$ref" "$path" "$work" "$plugins"
     printf '%s' "$_UPS_SRC_SHA" >"$work/sha"
   fi
 
@@ -2723,10 +2872,12 @@ main() {
 
   # Scan for all SKILL.md files (per agentskills.io spec)
   log "Scanning for SKILL.md files..."
-  local tmpfile
+  local tmpfile all_skills=""
   tmpfile=$(mktemp)
   if [[ -n "$plugins_file" ]]; then
-    discover_skill_files "$search_dir" | outside_plugins "$plugins_file" >"$tmpfile"
+    all_skills="$_UPS_TMPDIR/skills.all"
+    discover_skill_files "$search_dir" >"$all_skills"
+    outside_plugins "$plugins_file" <"$all_skills" >"$tmpfile"
   else
     discover_skill_files "$search_dir" >"$tmpfile"
   fi
@@ -2747,7 +2898,7 @@ main() {
   # Handle --list flag
   if [[ -n "$list_only" ]]; then
     if [[ -n "$plugins_file" ]]; then
-      list_plugins "$search_dir" "$repo" "$plugins_file" "$tmpfile"
+      list_plugins "$search_dir" "$repo" "$plugins_file" "$tmpfile" "$all_skills"
     else
       list_skills "$search_dir" "$repo"
     fi
@@ -2758,7 +2909,7 @@ main() {
   local skip_skills=""
   if [[ -n "$plugins_file" ]]; then
     if [[ -z "$install_all" && ${#selected_plugins[@]} -eq 0 ]]; then
-      list_plugins "$search_dir" "$repo" "$plugins_file" "$tmpfile"
+      list_plugins "$search_dir" "$repo" "$plugins_file" "$tmpfile" "$all_skills"
       echo ""
       rm -f "$tmpfile"
       die "Please specify which plugins to install using --plugin or --all, or only skills with --no-plugin"

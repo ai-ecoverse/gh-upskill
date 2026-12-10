@@ -21,6 +21,27 @@ MD
 cat > "$TMP/fixtures/curl" <<'CURL'
 #!/usr/bin/env bash
 set -e
+config="" args=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -K) config="$2"; shift 2 ;;
+    --parallel-max) shift 2 ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+if [[ -n "$config" ]]; then
+  printf '%s\n' "${args[*]}" >> "$FIXTURES/batches"
+  next_url=""
+  while IFS= read -r line; do
+    value="${line#* = \"}"; value="${value%\"}"; value="${value//\\\"/\"}"; value="${value//\\\\/\\}"
+    case "$line" in
+      "url = "*) next_url="$value" ;;
+      "output = "*) printf '%s %s\n' "$("$0" "${args[@]}" -o "$value" "$next_url")" "$value" ;;
+    esac
+  done < "$config"
+  exit 0
+fi
+set -- "${args[@]}"
 output="/dev/stdout" url="" accept="" auth="" write_status=""
 while [[ $# -gt 0 ]]; do
   case "$1" in

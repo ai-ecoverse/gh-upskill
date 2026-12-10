@@ -97,6 +97,12 @@ else
 fi
 popd >/dev/null
 
+echo "Test 9: Discovery keeps a multi-line description on the skill's line"
+discovered=$(discover_skill_files "$FIXTURES/literal-skill")
+assert_eq "literal block in discovery" "literal-skill|$FIXTURES/literal-skill/SKILL.md|Line one of the description. Line two of the description. Line three of the description." "$discovered"
+discovered=$(discover_skill_files "$FIXTURES" | wc -l | tr -d ' ')
+assert_eq "one discovery line per SKILL.md" "$(find "$FIXTURES" -name SKILL.md | wc -l | tr -d ' ')" "$discovered"
+
 echo ""
 echo "Results: $PASS passed, $FAIL failed"
 if [[ $FAIL -gt 0 ]]; then
