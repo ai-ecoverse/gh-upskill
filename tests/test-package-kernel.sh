@@ -5,7 +5,7 @@ ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 npm install --prefix "$TMP/kernel" --ignore-scripts --no-audit --no-fund \
-  @ai-ecoverse/slicc-kernel@1.177.0 \
+  @ai-ecoverse/slicc-kernel@1.204.0 \
   @ai-ecoverse/wasi-pnpm@12.9.1-21 \
   @ai-ecoverse/wasm-bash@5.3.0-23 \
   @ai-ecoverse/wasm-coreutils@9.12.0-15 \

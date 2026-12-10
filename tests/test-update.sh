@@ -109,7 +109,7 @@ case "$url" in
     fi ;;
   https://api.github.com/repos/test/repo/commits/*)
     ref="${url##*/commits/}"
-    if [[ "$ref" == main ]]; then ref=$head_sha; fi
+    if [[ "$ref" == main || "$ref" == HEAD ]]; then ref=$head_sha; fi
     if [[ -d "$FIXTURES/commits/$ref" ]]; then printf '{"sha":"%s"}' "$ref" > "$output"
     else printf '{"message":"No commit found"}' > "$output"; status=422; fi ;;
   https://api.github.com/repos/test/repo/git/trees/*)
@@ -122,7 +122,10 @@ case "$url" in
   https://api.github.com/repos/test/repo/contents/*)
     path="${url##*/contents/}"; ref="${path##*\?ref=}"; path="${path%%\?*}"
     cat "$FIXTURES/commits/$ref/$path" > "$output" ;;
-  https://codeload.github.com/test/repo/zip/refs/heads/main)
+  https://raw.githubusercontent.com/test/repo/*)
+    path="${url#https://raw.githubusercontent.com/test/repo/}"; ref="${path%%/*}"; path="${path#*/}"
+    cat "$FIXTURES/commits/$ref/$path" > "$output" ;;
+  https://codeload.github.com/test/repo/zip/HEAD | https://codeload.github.com/test/repo/zip/refs/heads/main)
     printf '%s' "$head_sha" > "$output" ;;
   */api/v1/download\?*)
     printf 'clawhub-zip' > "$output" ;;

@@ -31,7 +31,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$PREFIX" && -z "$BIN_DIR" ]] && { [[ -n "${SLICC_PAGE_LOOPBACK:-}" ]] || [[ "$(uname -s 2>/dev/null)" == Emscripten ]]; }; then
+if [[ -z "$PREFIX" && -z "$BIN_DIR" ]] && { [[ -n "${SLICC_PAGE_LOOPBACK:-}" ]] || [[ "$(uname -sm 2>/dev/null)" =~ (Emscripten|wasm32) ]]; }; then
   if [[ -x /usr/bin/upskill ]]; then
     echo "seven ships upskill in /usr/bin; nothing to install. Use --bin-dir to install a copy anyway."
     exit 0
