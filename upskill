@@ -233,13 +233,13 @@ github_api_request() {
 api_fetch() {
   local prefix="$1" first="${2:-}" plugins="${3:-}" w="$_UPS_API_WORK" n bad rc=0 i path target
   local -a files=()
-  n=$(UPS_PREFIX="$prefix" UPS_SRC="$_UPS_API_SRC" awk -F '\t' -v first="$first" -v plugins="$plugins" -v cfg="$w/curl.cfg" -v xl="$w/exec.list" -v fl="$w/plain.list" -v ll="$w/link.list" -v dl="$w/dirs.list" -v seen_file="$w/fetched.list" '
+  n=$(UPS_PREFIX="$prefix" UPS_SRC="$_UPS_API_SRC" awk -F '\t' -v first="$first" -v plugins="$plugins" -v cfg="$w/curl.cfg" -v xl="$w/exec.list" -v fl="$w/plain.list" -v ll="$w/link.list" -v dl="$w/dirs.list" -v bl="$w/batch.list" -v seen_file="$w/fetched.list" '
 BEGIN {
   prefix = ENVIRON["UPS_PREFIX"]
   src = ENVIRON["UPS_SRC"]
   while ((getline p < seen_file) > 0) seen[p] = 1
   close(seen_file)
-  printf "" > cfg; printf "" > xl; printf "" > fl; printf "" > ll; printf "" > dl
+  printf "" > cfg; printf "" > xl; printf "" > fl; printf "" > ll; printf "" > dl; printf "" > bl
 }
 $1 == "D" && first == "" && index($2, prefix) == 1 { print src "/" $2 > dl; next }
 $1 != "B" || err != "" { next }
@@ -258,7 +258,7 @@ prefix != "" && index($3, prefix) != 1 { next }
   seen[$3] = 1
   d = $3
   if (sub(/\/[^\/]*$/, "", d) && !(d in made)) { made[d] = 1; print src "/" d > dl }
-  print $3 >> seen_file
+  print $3 > bl
   print "url = " $4 "\noutput = " $5 > cfg
   n++
 }
@@ -277,7 +277,10 @@ END { if (err != "") print "E" err; else print n + 0 }' "$w/tree.tsv")
   fi
   bad=$(awk -v n="$n" '$1 !~ /^2/ { print; bad = 1; exit } { ok++ } END { if (!bad && ok < n) print "000 " }' "$w/curl.out")
   if [[ -n "$bad" ]]; then
-    handle_github_error "${bad%% *}" "$(cat "${bad#* }" 2>/dev/null)"
+    local body=""
+    body=$(cat "${bad#* }" 2>/dev/null) || body=""
+    api_discard_batch
+    handle_github_error "${bad%% *}" "$body"
   fi
   IFS=$'\n' read -r -d '' -a files <"$w/exec.list" || true
   for ((i = 0; i < ${#files[@]}; i += 256)); do chmod 755 "${files[@]:i:256}"; done
@@ -289,11 +292,21 @@ END { if (err != "") print "E" err; else print n + 0 }' "$w/tree.tsv")
   for path in ${files[@]+"${files[@]}"}; do
     target=$(cat "$_UPS_API_SRC/$path")
     if [[ -z "$target" || "$target" == /* || "$target" =~ (^|/)\.\.(/|$) ]]; then
+      api_discard_batch
       die "Unsafe symbolic link in repository: $path"
     fi
     rm "$_UPS_API_SRC/$path"
     ln -s "$target" "$_UPS_API_SRC/$path"
   done
+  cat "$w/batch.list" >>"$w/fetched.list"
+}
+
+api_discard_batch() {
+  local -a batch=()
+  local i
+  IFS=$'\n' read -r -d '' -a batch <"$_UPS_API_WORK/batch.list" || true
+  for ((i = 0; i < ${#batch[@]}; i++)); do batch[i]="$_UPS_API_SRC/${batch[i]}"; done
+  for ((i = 0; i < ${#batch[@]}; i += 256)); do rm -f "${batch[@]:i:256}"; done
 }
 
 download_api_repository() {
@@ -2513,10 +2526,21 @@ update_one() {
   fi
   log "Updating $name from $source${path:+ ($path)}${ref:+, ref $ref}${sha:+, installed ${sha:0:7}}"
 
-  local work key plugins=""
+  local work key="$source@$ref" plugins="" line index=0
   [[ "$type" != plugin ]] || plugins=1
-  key=$(printf '%s' "$source@$ref" | tr -c 'A-Za-z0-9' '_')
-  work="$_UPS_TMPDIR/cache-$key"
+  if [[ -f "$_UPS_TMPDIR/cache.keys" ]]; then
+    while IFS= read -r line; do
+      index=$((index + 1))
+      [[ "$line" != "$key" ]] || break
+    done <"$_UPS_TMPDIR/cache.keys"
+    [[ "$line" == "$key" ]] || index=0
+  fi
+  if [[ $index -eq 0 ]]; then
+    printf '%s\n' "$key" >>"$_UPS_TMPDIR/cache.keys"
+    index=$(wc -l <"$_UPS_TMPDIR/cache.keys")
+    index=$((index))
+  fi
+  work="$_UPS_TMPDIR/cache-$index"
   if [[ -f "$work/sha" && -d "$work/src" ]]; then
     _UPS_SRC_REPO="$source" _UPS_SRC_ROOT="$work/src" _UPS_API_TREE=""
     _UPS_SRC_SHA=""

@@ -119,7 +119,12 @@ case "$url" in
           done) | jq -s --arg sha "$sha" '{sha: $sha, truncated: false, tree: .}' > "$output" ;;
         /contents/*)
           path="${rest#/contents/}"; ref="${path##*\?ref=}"; path="${path%%\?*}"
-          cat "$R/commits/$ref/$path" > "$output" ;;
+          if [[ -n "${FAIL_ONCE:-}" && "$repo/$path" == "$FAIL_ONCE" && ! -e "$FIXTURES/failed-once" ]]; then
+            : > "$FIXTURES/failed-once"
+            printf '{"message":"Server Error"}' > "$output"; status=500
+          else
+            cat "$R/commits/$ref/$path" > "$output"
+          fi ;;
         *) printf '{"message":"unexpected URL"}' > "$output"; status=404 ;;
       esac
     fi ;;
@@ -517,6 +522,35 @@ t_invalid_names() {
   test -f D/a/plugin.json || fail "valid one-letter name refused"
 }
 
+t_update_cache_key() {
+  local repo
+  for repo in foo-bar foo_bar; do
+    rm -rf "${FIX:?}/$repo" "$TMP/$repo-src"
+    mkdir -p "$TMP/$repo-src/skills/x" "$TMP/$repo-src/skills/y"
+    printf -- '---\nname: x\ndescription: x\n---\nx from %s\n' "$repo" > "$TMP/$repo-src/skills/x/SKILL.md"
+    printf -- '---\nname: y\ndescription: y\n---\ny from %s\n' "$repo" > "$TMP/$repo-src/skills/y/SKILL.md"
+    mkrepo "$repo" "$C1" "$TMP/$repo-src"
+  done
+  up test/foo-bar --skill x --dest D
+  up test/foo_bar --skill y --dest D
+  up update --all --force --dest D
+  has D/x/SKILL.md "x from foo-bar"
+  has D/y/SKILL.md "y from foo_bar"
+  [[ "$(mj .source D/y)" == test/foo_bar ]] || fail "y source"
+}
+
+t_update_after_failed_download() {
+  up test/spec --plugin acme.tools --dest D
+  up test/spec --skill deploy --dest D
+  rm -f "$FIX/failed-once"
+  if FAIL_ONCE=spec/skills/deploy/scripts/rollback.sh up update --all --force --dest D > upd.log 2>&1; then fail "update with a failed download succeeded"; fi
+  test -e "$FIX/failed-once" || fail "the failing download was never requested"
+  has upd.log "HTTP 500"
+  cmp "$SRC/spec/skills/deploy/scripts/rollback.sh" D/deploy/scripts/rollback.sh || fail "the skill got the failed download"
+  lacks D/deploy/scripts/rollback.sh "Server Error"
+  test -x D/deploy/scripts/rollback.sh || fail "rollback.sh not executable"
+}
+
 scaled_repo() {
   local n="$1" i src="$TMP/scale-src-$1"
   rm -rf "$FIX/scale$n" "$src"
@@ -594,6 +628,8 @@ check "unmarked plugin folder: skip, or replace with --force" api t_unmarked_and
 check "invalid manifest names are refused" api t_invalid_names
 check "plugin and skill on the same destination folder are refused" api t_collision
 check "process count does not grow with the number of skills" api t_constant_processes
+check "update keeps repositories with similar names apart" api t_update_cache_key
+check "update after a failed download fetches the file again" api t_update_after_failed_download
 
 echo ""
 echo "$PASSED passed, ${#FAILED[@]} failed"
