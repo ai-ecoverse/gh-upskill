@@ -13,7 +13,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 FIX="$TMP/fixtures"
 REPO="$FIX/repo.git"
-mkdir -p "$TMP/bin" "$TMP/bin-jq" "$TMP/bin-tar" "$TMP/bin-unzip" "$TMP/bin-ghgit" "$FIX" "$TMP/home"
+mkdir -p "$TMP/bin" "$TMP/bin-jq" "$TMP/bin-tar" "$TMP/bin-drop" "$TMP/bin-unzip" "$TMP/bin-ghgit" "$FIX" "$TMP/home"
 
 g() { git -C "$TMP/work" -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false -c tag.gpgsign=false "$@"; }
 skill_md() { printf -- '---\nname: %s\ndescription: %s\n---\n%s\n' "$1" "$2" "$3"; }
@@ -39,6 +39,15 @@ g checkout -q -b feature/x
 skill_md demo 'demo skill' 'demo on feature/x' > "$TMP/work/skills/demo/SKILL.md"
 g commit -q -am feature
 C3=$(g rev-parse HEAD)
+g checkout -q -b intl main
+mkdir -p "$TMP/work/skills/café/scripts"
+skill_md cafe 'non-ASCII folder' 'cafe' > "$TMP/work/skills/café/SKILL.md"
+printf '#!/usr/bin/env bash\necho ü\n' > "$TMP/work/skills/café/scripts/ünï.sh"
+chmod 755 "$TMP/work/skills/café/scripts/ünï.sh"
+printf 'notes\n' > "$TMP/work/skills/café/notes.txt"
+printf 'back\n' > "$TMP/work/skills/café/back\\slash [x]*.txt"
+g add -- skills
+g commit -q -m intl
 g checkout -q main
 printf 'readme 2\n' > "$TMP/work/README.md"
 g commit -q -am two
@@ -136,7 +145,7 @@ case "$url" in
           if sha=$(commit_of "$ref"); then reply 200 "{\"sha\":\"$sha\"}"; else reply 422 '{"message":"No commit found for SHA"}'; fi ;;
         /git/trees/*)
           sha="${rest#/git/trees/}"; sha="${sha%%\?*}"
-          git -C "$R" ls-tree -r -t --full-tree "$sha" | awk -F '\t' '{ split($1, m, " "); printf "%s\t%s\t%s\t%s\n", m[1], m[2], m[3], $2 }' |
+          git -C "$R" ls-tree -r -t -z --full-tree "$sha" | tr '\0' '\n' | awk -F '\t' '{ split($1, m, " "); printf "%s\t%s\t%s\t%s\n", m[1], m[2], m[3], $2 }' |
             jq -R -s --arg sha "$sha" '{sha: $sha, truncated: false, tree: [split("\n")[] | select(length > 0) | split("\t") | {mode: .[0], type: .[1], sha: .[2], path: .[3]}]}' > "$output" ;;
         /contents/*)
           path="${rest#/contents/}"; ref="${path##*\?ref=}"; path=$(decode "${path%%\?*}")
@@ -191,18 +200,34 @@ done
 ln -s "$(command -v jq)" "$TMP/bin-jq/jq"
 ln -s "$(command -v tar)" "$TMP/bin-tar/tar"
 ln -s "$(command -v gzip)" "$TMP/bin-tar/gzip"
+UTF8_LOCALE=$(locale -a 2>/dev/null | grep -i -E '^(C|en_US)\.utf-?8$' | head -n 1 || true)
 HAVE_UNZIP=""
 if command -v unzip >/dev/null 2>&1; then
   ln -s "$(command -v unzip)" "$TMP/bin-unzip/unzip"
   HAVE_UNZIP=1
 fi
-chmod +x "$TMP/bin/curl" "$TMP/bin-ghgit/gh" "$TMP/bin-ghgit/git"
+cat > "$TMP/bin-drop/tar" <<'TAR'
+#!/usr/bin/env bash
+PATH="$HOST_PATH"
+args=() list=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == -T ]]; then list="$2"; shift 2; else args+=("$1"); shift; fi
+done
+if [[ -n "$list" ]]; then
+  grep -v notes.txt "$list" > "$list.drop" || true
+  exec tar "${args[@]}" -T "$list.drop"
+fi
+exec tar "${args[@]}"
+TAR
+ln -s "$(command -v gzip)" "$TMP/bin-drop/gzip"
+chmod +x "$TMP/bin/curl" "$TMP/bin-ghgit/gh" "$TMP/bin-ghgit/git" "$TMP/bin-drop/tar"
 
 export HOST_PATH="$PATH" FIXTURES="$FIX" HOME="$TMP/home"
 unset GITHUB_TOKEN GH_TOKEN PNPM_HOME SLICC_PAGE_LOOPBACK PRIVATE RAW_REFUSES_TOKEN RAW_DOWN CODELOAD ARCHIVE
 REST_PATH="$TMP/bin:$TMP/bin-jq"
 TAR_PATH="$TMP/bin:$TMP/bin-jq:$TMP/bin-tar:$TMP/bin-ghgit"
 TAR_ONLY_PATH="$TMP/bin:$TMP/bin-tar"
+DROP_PATH="$TMP/bin:$TMP/bin-jq:$TMP/bin-drop"
 ZIP_PATH="$TMP/bin:$TMP/bin-jq:$TMP/bin-unzip:$TMP/bin-ghgit"
 ALL_PATH="$TMP/bin:$TMP/bin-jq:$TMP/bin-tar:$TMP/bin-unzip:$TMP/bin-ghgit"
 JQ="$(command -v jq)"
@@ -463,6 +488,54 @@ t_update_outdated_tar() {
   git -C "$REPO" update-ref refs/heads/main "$C2"
 }
 
+same_files() {
+  local rel n1 n2
+  n1=$(find "$1" \( -type f -o -type l \) | wc -l | tr -d ' ')
+  n2=$(find "$2" \( -type f -o -type l \) | wc -l | tr -d ' ')
+  [[ "$n1" -eq "$n2" ]] || fail "$2 has $n2 files, $1 has $n1"
+  while IFS= read -r rel; do
+    [[ "$rel" == ./.upskill ]] && continue
+    cmp "$1/$rel" "$2/$rel" || fail "$2/$rel differs from $1/$rel"
+    [[ "$(test -x "$1/$rel" && echo x)" == "$(test -x "$2/$rel" && echo x)" ]] || fail "$rel mode differs"
+  done < <(cd "$1" && find . -type f)
+  [[ "$(marker_view "$1")" == "$(marker_view "$2")" ]] || fail "markers differ: $(marker_view "$1") vs $(marker_view "$2")"
+}
+
+intl_ok() {
+  test -f "$1/café/SKILL.md" || fail "$1/café/SKILL.md missing"
+  test -x "$1/café/scripts/ünï.sh" || fail "$1/café/scripts/ünï.sh missing or not executable"
+  test -f "$1/café/notes.txt" || fail "$1/café/notes.txt missing"
+  test -f "$1/café/back\\slash [x]*.txt" || fail "$1/café file with a backslash missing"
+}
+
+t_non_ascii_names() {
+  local loc
+  for loc in C "${UTF8_LOCALE:-}"; do
+    [[ -n "$loc" ]] || continue
+    rm -rf "T-$loc" "R-$loc" "Z-$loc"
+    LC_ALL=$loc up "$TAR_PATH" test/repo -b intl --skill cafe --dest "T-$loc" > "t-$loc.log" 2>&1 || fail "tarball install under LC_ALL=$loc failed: $(cat "t-$loc.log")"
+    LC_ALL=$loc up "$REST_PATH" test/repo -b intl --skill cafe --dest "R-$loc" > "r-$loc.log" 2>&1 || fail "REST install under LC_ALL=$loc failed: $(cat "r-$loc.log")"
+    intl_ok "T-$loc"
+    intl_ok "R-$loc"
+    same_files "R-$loc/café" "T-$loc/café"
+    LC_ALL=$loc up "$TAR_PATH" test/repo -b intl --path 'skills/café' --all --dest "P-$loc" > "p-$loc.log" 2>&1 || fail "--path with a non-ASCII folder under LC_ALL=$loc failed"
+    intl_ok "P-$loc"
+    if [[ -n "$HAVE_UNZIP" ]]; then
+      : > "$FIX/requests"
+      LC_ALL=$loc up "$ZIP_PATH" test/repo -b intl --skill cafe --dest "Z-$loc" > "z-$loc.log" 2>&1 || fail "ZIP-rung install under LC_ALL=$loc failed: $(cat "z-$loc.log")"
+      intl_ok "Z-$loc"
+      same_files "R-$loc/café" "Z-$loc/café"
+    fi
+  done
+  no_violations
+}
+
+t_unresolvable_name_fails() {
+  up "$DROP_PATH" test/repo -b intl --skill cafe --dest D > d.log 2>&1 && fail "an install missing a file succeeded"
+  has d.log 'Could not extract skills/café/notes.txt'
+  test ! -e D/café || fail "a partial skill was installed"
+}
+
 craft() {
   python3 - "$@" <<'PY'
 import io, sys, tarfile, time, zipfile
@@ -552,6 +625,8 @@ check "private repository with a token" t_private_repo
 check "raw outage falls back to the API" t_raw_outage_falls_back_to_api
 check "update and outdated on tarball installs" t_update_outdated_tar
 check "extraction safety" t_extraction_safety
+check "non-ASCII and backslash names in every rung and locale" t_non_ascii_names
+check "a member tar does not extract fails the install" t_unresolvable_name_fails
 
 echo ""
 echo "$PASSED passed, ${#FAILED[@]} failed, $SKIPPED skipped"

@@ -330,8 +330,9 @@ END { if (err != "") print "E" err; else print n + 0 }' "$w/tree.tsv")
   n=$(awk -v cfg="$w/api.cfg" '
 BEGIN { printf "" > cfg }
 FNR == NR { s = index($0, " "); if (substr($0, 1, s - 1) ~ /^2/) ok[substr($0, s + 1)] = 1; next }
-!($1 in ok) { print "url = " $2 "\noutput = " $3 > cfg; n++ }
-END { print n + 0 }' "$w/curl.out" FS='\t' "$w/api.map")
+{ split($0, f, "\t") }
+!(f[1] in ok) { print "url = " f[2] "\noutput = " f[3] > cfg; n++ }
+END { print n + 0 }' "$w/curl.out" "$w/api.map")
   if [[ "$n" -gt 0 ]]; then
     log "raw.githubusercontent.com did not serve $n file(s); fetching them through the GitHub API ..."
     api_batch "$w/api.cfg" "$w/curl.out" "${args[@]}"
@@ -2259,15 +2260,21 @@ source_check_links() {
 }
 
 try_zip_download() {
-  local ref="$1" work="$2" zip_file entries comment top_dir bad
+  local ref="$1" work="$2" zip_file listing entries comment top_dir bad
   zip_file="$work/repo.zip"
   archive_download zip "$ref" "$zip_file" || return $?
-  if ! entries=$(unzip -l "$zip_file" 2>/dev/null | awk 'NR>3 && /^[ ]*[0-9]/ {print $NF}'); then
+  if ! listing=$(unzip -l "$zip_file" 2>/dev/null); then
     rm -f "$zip_file"
     return 1
   fi
+  entries=$(awk 'NR>3 && /^[ ]*[0-9]/ {print $NF}' <<<"$listing")
   if grep -qE '(^|/)\.\.(/|$)' <<<"$entries"; then
     log "Warning: ZIP archive contains path traversal entries, skipping"
+    rm -f "$zip_file"
+    return 1
+  fi
+  if LC_ALL=C grep -q -e '[^ -~]' -e '#U[0-9A-Fa-f]\{4\}' -e '#L[0-9A-Fa-f]\{6\}' <<<"$listing"; then
+    log "The ZIP archive of $_UPS_SRC_REPO has non-ASCII file names, which unzip may rename; not using it"
     rm -f "$zip_file"
     return 1
   fi
@@ -2276,6 +2283,7 @@ try_zip_download() {
     _UPS_SRC_SHA="$comment"
   fi
   if ! unzip -q "$zip_file" -d "$work/unzipped" 2>/dev/null; then
+    log "unzip could not extract the ZIP archive of $_UPS_SRC_REPO; not using it"
     rm -rf "$work/unzipped" "$zip_file"
     _UPS_SRC_SHA=""
     return 1
@@ -2296,11 +2304,17 @@ try_tar_download() {
   archive_download tar.gz "$ref" "$file" || return $?
   _UPS_SRC_SHA=$(gzip -dc "$file" 2>/dev/null | head -c 1024 | tr '\0' '\n' | sed -n 's/^[0-9]* comment=\([0-9a-f]\{40\}\)$/\1/p' | head -n 1) || true
   [[ "$_UPS_SRC_SHA" =~ ^[0-9a-f]{40}$ ]] || _UPS_SRC_SHA=""
-  if ! tar -tzf "$file" >"$work/tar.names" 2>/dev/null; then
+  tar_flavor
+  if ! tar ${_UPS_TAR_LIST[@]+"${_UPS_TAR_LIST[@]}"} -tzf "$file" >"$work/tar.names" 2>/dev/null; then
     log "Could not read the tarball of $_UPS_SRC_REPO"
     rm -f "$file" "$work/tar.names"
     _UPS_SRC_SHA=""
     return 1
+  fi
+  local member_file="$work/tar.names"
+  if grep -qF "\\" "$member_file"; then
+    tar_unescape_names "$member_file" >"$work/tar.raw"
+    member_file="$work/tar.raw"
   fi
   top=$(awk -v out="$work/tar.list" '
 BEGIN { printf "" > out }
@@ -2328,18 +2342,61 @@ END {
     while (sub(/\/[^\/]*$/, "", d)) if ((d in seen) && seen[d] == "F") { print "E"; exit }
   }
   print top
-}' "$work/tar.names")
-  rm -f "$work/tar.names"
+}' "$member_file")
+  rm -f "$work/tar.names" "$work/tar.raw"
   [[ "$top" != E ]] || die "Unsafe path in GitHub archive."
   _UPS_TAR_FILE="$file" _UPS_TAR_WORK="$work" _UPS_TAR_TOP="$top"
   : >"$work/tar.done"
   printf '%s\n' "$top" >"$work/tar.top"
 }
 
+tar_flavor() {
+  [[ -z "${_UPS_TAR_FLAVOR:-}" ]] || return 0
+  local version
+  version=$(tar --version 2>/dev/null) || version=""
+  if [[ "$version" == *"GNU tar"* ]]; then
+    _UPS_TAR_FLAVOR=gnu
+    _UPS_TAR_LIST=(--quoting-style=escape)
+    _UPS_TAR_EXTRACT=(--no-unquote)
+  else
+    _UPS_TAR_FLAVOR=other
+    _UPS_TAR_LIST=()
+    _UPS_TAR_EXTRACT=()
+  fi
+}
+
+tar_unescape() {
+  local s="$1" out="" c
+  while [[ "$s" == *\\* ]]; do
+    out+="${s%%\\*}"
+    s="${s#*\\}"
+    if [[ "$s" =~ ^[0-7]{3} ]]; then
+      if [[ "${s:0:3}" == 000 ]]; then c=$'\001'; else printf -v c '%b' "\\0${s:0:3}"; fi
+      out+="$c"
+      s="${s:3}"
+    elif [[ "$s" == \\* ]]; then
+      out+="\\"
+      s="${s:1}"
+    else
+      out+=$'\001'
+      s="${s:1}"
+    fi
+  done
+  printf '%s\n' "$out$s"
+}
+
+tar_unescape_names() {
+  local line
+  while IFS= read -r line; do
+    if [[ "$line" == *\\* ]]; then tar_unescape "$line"; else printf '%s\n' "$line"; fi
+  done <"$1"
+}
+
 tar_fetch() {
   local prefix="$1" first="${2:-}" plugins="${3:-}" w="$_UPS_TAR_WORK" root="$_UPS_SRC_ROOT" n i bad
   local -a files=()
-  n=$(UPS_PREFIX="$prefix" UPS_SRC="$root" UPS_TOP="$_UPS_TAR_TOP" awk -F '\t' -v first="$first" -v plugins="$plugins" -v want="$w/tar.want" -v bl="$w/batch.list" -v dl="$w/dirs.list" -v done_file="$w/tar.done" '
+  tar_flavor
+  n=$(UPS_PREFIX="$prefix" UPS_SRC="$root" UPS_TOP="$_UPS_TAR_TOP" awk -F '\t' -v pattern="${_UPS_TAR_FLAVOR/gnu/}" -v first="$first" -v plugins="$plugins" -v want="$w/tar.want" -v bl="$w/batch.list" -v dl="$w/dirs.list" -v done_file="$w/tar.done" '
 BEGIN {
   prefix = ENVIRON["UPS_PREFIX"]; src = ENVIRON["UPS_SRC"]; top = ENVIRON["UPS_TOP"]
   while ((getline p < done_file) > 0) seen[p] = 1
@@ -2350,17 +2407,24 @@ prefix != "" && index($2, prefix) != 1 { next }
 $1 == "D" { if (first == "") print src "/" $2 > dl; next }
 ($2 in seen) { next }
 first != "" && $2 !~ /(^|\/)SKILL\.md$/ && (plugins == "" || $2 !~ /(^|\/)(plugin|mcp|\.mcp)\.json$/) { next }
-{ print top "/" $2 > want; print $2 > bl; n++ }
+{ w = top "/" $2; if (pattern != "") gsub(/[][\\*?]/, "\\\\&", w); print w > want; print $2 > bl; n++ }
 END { print n + 0 }' "$w/tar.list")
   IFS=$'\n' read -r -d '' -a files <"$w/dirs.list" || true
   batch_run 2 mkdir -p ${files[@]+"${files[@]}"}
   files=()
   [[ "$n" -gt 0 ]] || return 0
   mkdir -p "$root"
-  if ! tar -xzf "$_UPS_TAR_FILE" -C "$root" --strip-components=1 -T "$w/tar.want" 2>/dev/null; then
+  if ! tar -xzf "$_UPS_TAR_FILE" -C "$root" --strip-components=1 ${_UPS_TAR_EXTRACT[@]+"${_UPS_TAR_EXTRACT[@]}"} -T "$w/tar.want" 2>/dev/null; then
     tar_discard_batch
     die "Could not extract the tarball of $_UPS_SRC_REPO"
   fi
+  local rel
+  while IFS= read -r rel; do
+    if [[ ! -e "$root/$rel" && ! -L "$root/$rel" ]]; then
+      tar_discard_batch
+      die "Could not extract $rel from the tarball of $_UPS_SRC_REPO"
+    fi
+  done <"$w/batch.list"
   if ! bad=$(source_check_links "$root"); then
     tar_discard_batch
     die "Unsafe symbolic link in repository: $bad"
