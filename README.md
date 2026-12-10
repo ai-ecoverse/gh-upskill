@@ -2,7 +2,7 @@
 
 # upskill
 
-[![83% Vibe_Coded](https://img.shields.io/badge/83%25-Vibe_Coded-ff69b4?style=for-the-badge&logo=robot&logoColor=white)](https://github.com/ai-ecoverse/vibe-coded-badge-action)
+[![86% Vibe_Coded](https://img.shields.io/badge/86%25-Vibe_Coded-ff69b4?style=for-the-badge&logo=robot&logoColor=white)](https://github.com/ai-ecoverse/vibe-coded-badge-action)
 
 Install [Agent Skills](https://agentskills.io) and whole [Agent Plugins](https://agent-plugins.org) from GitHub repositories.
 
