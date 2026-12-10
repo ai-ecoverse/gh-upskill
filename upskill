@@ -231,9 +231,9 @@ github_api_request() {
 }
 
 api_fetch() {
-  local prefix="$1" first="${2:-}" w="$_UPS_API_WORK" n bad rc=0 i path target
+  local prefix="$1" first="${2:-}" plugins="${3:-}" w="$_UPS_API_WORK" n bad rc=0 i path target
   local -a files=()
-  n=$(UPS_PREFIX="$prefix" UPS_SRC="$_UPS_API_SRC" awk -F '\t' -v first="$first" -v cfg="$w/curl.cfg" -v xl="$w/exec.list" -v fl="$w/plain.list" -v ll="$w/link.list" -v seen_file="$w/fetched.list" '
+  n=$(UPS_PREFIX="$prefix" UPS_SRC="$_UPS_API_SRC" awk -F '\t' -v first="$first" -v plugins="$plugins" -v cfg="$w/curl.cfg" -v xl="$w/exec.list" -v fl="$w/plain.list" -v ll="$w/link.list" -v seen_file="$w/fetched.list" '
 BEGIN {
   prefix = ENVIRON["UPS_PREFIX"]
   src = ENVIRON["UPS_SRC"]
@@ -242,7 +242,7 @@ BEGIN {
   printf "" > cfg; printf "" > xl; printf "" > fl; printf "" > ll
 }
 $1 != "B" || err != "" { next }
-first != "" && $6 != "1" { next }
+first != "" && $6 != "1" && (plugins == "" || $6 != "2") { next }
 prefix != "" && index($3, prefix) != 1 { next }
 ($3 in seen) { next }
 {
@@ -307,13 +307,13 @@ download_api_repository() {
   github_api_request "https://api.github.com/repos/$_UPS_API_REPO/commits/$encoded"
   _UPS_API_SHA=$(printf '%s' "$_GITHUB_CURL_BODY" | jq -er '.sha')
   github_api_request -o "$_UPS_API_TREE" "https://api.github.com/repos/$_UPS_API_REPO/git/trees/$_UPS_API_SHA?recursive=1"
-  jq -r --arg repo "$_UPS_API_REPO" --arg sha "$_UPS_API_SHA" --arg src "$_UPS_API_SRC" --arg sub "$sub_path" --arg plugins "$plugins" '
+  jq -r --arg repo "$_UPS_API_REPO" --arg sha "$_UPS_API_SHA" --arg src "$_UPS_API_SRC" '
 def cfg: "\"" + (gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\"";
 def url: if .mode == "120000" then "https://api.github.com/repos/\($repo)/git/blobs/\(.sha)" else "https://api.github.com/repos/\($repo)/contents/\(.path | split("/") | map(@uri) | join("/"))?ref=\($sha)" end;
-def first: ($sub == "" or (.path | startswith($sub + "/"))) and ((.path | test("(^|/)SKILL\\.md$")) or ($plugins != "" and (.path | test("(^|/)(plugin|mcp|\\.mcp)\\.json$"))));
+def first: if .path | test("(^|/)SKILL\\.md$") then "1" elif .path | test("(^|/)(plugin|mcp|\\.mcp)\\.json$") then "2" else "0" end;
 if .truncated != false or (.tree | type) != "array" then "E\tGitHub tree is truncated or invalid; narrow the repository or use the ZIP/clone path."
 elif any(.tree[]; (.path | type) != "string" or (.path | test("(^/|(^|/)\\.\\.?(/|$)|[\u0000-\u001f|])"))) then "E\tUnsafe path in GitHub tree."
-else "V", (.tree[] | if .type == "tree" then "D\t\($src)/\(.path)" elif .type == "blob" then ["B", (.mode // ""), .path, (url | cfg), ($src + "/" + .path | cfg), (if first then "1" else "0" end)] | join("\t") else empty end)
+else "V", (.tree[] | if .type == "tree" then "D\t\($src)/\(.path)" elif .type == "blob" then ["B", (.mode // ""), .path, (url | cfg), ($src + "/" + .path | cfg), first] | join("\t") else empty end)
 end' "$_UPS_API_TREE" >"$_UPS_API_WORK/tree.tsv" || true
   status=$(awk -F '\t' -v dl="$_UPS_API_WORK/dirs.list" 'BEGIN { printf "" > dl } NR == 1 { print } $1 == "D" { print substr($0, 3) > dl }' "$_UPS_API_WORK/tree.tsv")
   [[ "$status" != E$'\t'* ]] || die "${status#E$'\t'}"
@@ -322,7 +322,7 @@ end' "$_UPS_API_TREE" >"$_UPS_API_WORK/tree.tsv" || true
   : >"$_UPS_API_WORK/fetched.list"
   IFS=$'\n' read -r -d '' -a dirs <"$_UPS_API_WORK/dirs.list" || true
   for ((i = 0; i < ${#dirs[@]}; i += 256)); do mkdir -p "${dirs[@]:i:256}"; done
-  api_fetch "" 1
+  api_fetch "${sub_path:+$sub_path/}" 1 "$plugins"
 }
 
 download_api_skill() {
@@ -902,7 +902,7 @@ END {
 mcp_servers() {
   local flat
   flat=$(json_flat "$1") || return 0
-  printf '%s\n' "$flat" | awk -F '\t' -v SEP="$(printf '\034')" '
+  awk -F '\t' -v SEP=$'\034' '
 $0 != "" {
   p = $1; v = substr($0, length(p) + 2)
   c++; path[c] = p; value[c] = v
@@ -928,7 +928,7 @@ END {
     if (name in type) d = d " (" type[name] ")"
     print name "\t" d
   }
-}'
+}' <<<"$flat"
 }
 
 valid_plugin_name() {
@@ -1086,24 +1086,38 @@ BEGIN {
 }'
 }
 
+print_plugin_skills() {
+  local sname spath sdesc any=""
+  while IFS='|' read -r sname spath sdesc; do
+    [[ -n "$any" ]] || echo "  Skills:"
+    any=1
+    printf '    %s (%s)\n' "$sname" "${spath#"$1"/}"
+  done
+  [[ -n "$any" ]] || echo "  Skills: none"
+}
+
 describe_plugin() {
-  local name="$1" root="$2" manifest="$3" base="$4" body_only="${5:-}"
+  local name="$1" root="$2" manifest="$3" base="$4" body_only="${5:-}" skills="${6:-}"
   local bold='\033[1m' cyan='\033[36m' reset='\033[0m'
-  local description mcp sname spath sdesc server desc any
-  description=$(marker_get "$manifest" description)
+  local description="" mcp server desc any dump
+  if dump=$(marker_dump "$manifest"); then
+    dump=$'\n'"$dump"
+    if [[ "$dump" == *$'\n'description$'\t'* ]]; then
+      description="${dump#*$'\n'description$'\t'}"
+      description="${description%%$'\n'*}"
+    fi
+  fi
   if [[ -n "$body_only" ]]; then
     [[ -z "$description" ]] || echo "Description: $description"
   else
     printf "${bold}%s${reset} ${cyan}(%s)${reset}\n" "$name" "${manifest#"$base"/}"
     [[ -z "$description" ]] || echo "$description"
   fi
-  any=""
-  while IFS='|' read -r sname spath sdesc; do
-    [[ -n "$any" ]] || echo "  Skills:"
-    any=1
-    printf '    %s (%s)\n' "$sname" "${spath#"$root"/}"
-  done < <(discover_skill_files "$root" | sorted_lines)
-  [[ -n "$any" ]] || echo "  Skills: none"
+  if [[ -n "$skills" ]]; then
+    print_plugin_skills "$root" <"$skills"
+  else
+    discover_skill_files "$root" | sorted_lines | print_plugin_skills "$root"
+  fi
   any=""
   if mcp=$(plugin_mcp_file "$root" "$manifest"); then
     while IFS=$'\t' read -r server desc; do
@@ -1123,10 +1137,32 @@ list_plugins() {
   echo "Available plugins in repository:"
   echo "================================"
   echo ""
+  local split="" index=0
+  if [[ -n "${5:-}" ]]; then
+    split="$_UPS_TMPDIR/plugin-skills"
+    sorted_lines <"$5" | awk -v plugins="$plugins" -v out="$split" '
+BEGIN {
+  while ((getline l < plugins) > 0) {
+    split(l, f, "\t")
+    roots[++n] = f[2] "/"
+    printf "" > (out "." n)
+    close(out "." n)
+  }
+  close(plugins)
+}
+{
+  i = index($0, "|")
+  rest = i ? substr($0, i + 1) : ""
+  j = index(rest, "|")
+  path = j ? substr(rest, 1, j - 1) : rest
+  for (k = 1; k <= n; k++) if (index(path, roots[k]) == 1) { print >> (out "." k); close(out "." k) }
+}'
+  fi
   while IFS=$'\t' read -r name root manifest; do
     count=$((count + 1))
+    index=$((index + 1))
     [[ -n "$first" ]] || first="$name"
-    describe_plugin "$name" "$root" "$manifest" "$search_dir"
+    describe_plugin "$name" "$root" "$manifest" "$search_dir" "" "${split:+$split.$index}"
     echo ""
   done <"$plugins"
   echo "Found $count plugin(s)"
@@ -2451,19 +2487,20 @@ update_one() {
   fi
   log "Updating $name from $source${path:+ ($path)}${ref:+, ref $ref}${sha:+, installed ${sha:0:7}}"
 
-  # ZIP/clone downloads hold the whole repository: share them between skills
-  # from the same repo and ref. REST downloads are per skill path.
-  local work="$_UPS_TMPDIR/fetch-$idx"
-  if ! use_api_download; then
-    local key
-    key=$(printf '%s' "$source@$ref" | tr -c 'A-Za-z0-9' '_')
-    work="$_UPS_TMPDIR/cache-$key"
-  fi
+  local work key plugins=""
+  [[ "$type" != plugin ]] || plugins=1
+  key=$(printf '%s' "$source@$ref" | tr -c 'A-Za-z0-9' '_')
+  work="$_UPS_TMPDIR/cache-$key"
   if [[ -f "$work/sha" && -d "$work/src" ]]; then
     _UPS_SRC_REPO="$source" _UPS_SRC_ROOT="$work/src" _UPS_API_TREE=""
-    _UPS_SRC_SHA=$(cat "$work/sha")
+    _UPS_SRC_SHA=""
+    read -r _UPS_SRC_SHA <"$work/sha" || true
+    if [[ -f "$work/tree.tsv" ]]; then
+      _UPS_API_REPO="$source" _UPS_API_SRC="$work/src" _UPS_API_WORK="$work" _UPS_API_TREE="$work/tree.json" _UPS_API_SHA="$_UPS_SRC_SHA"
+      api_fetch "${path:+$path/}" 1 "$plugins"
+    fi
   else
-    fetch_github_source "$source" "$ref" "$path" "$work" "$([[ "$type" != plugin ]] || printf 1)"
+    fetch_github_source "$source" "$ref" "$path" "$work" "$plugins"
     printf '%s' "$_UPS_SRC_SHA" >"$work/sha"
   fi
 
@@ -2785,10 +2822,12 @@ main() {
 
   # Scan for all SKILL.md files (per agentskills.io spec)
   log "Scanning for SKILL.md files..."
-  local tmpfile
+  local tmpfile all_skills=""
   tmpfile=$(mktemp)
   if [[ -n "$plugins_file" ]]; then
-    discover_skill_files "$search_dir" | outside_plugins "$plugins_file" >"$tmpfile"
+    all_skills="$_UPS_TMPDIR/skills.all"
+    discover_skill_files "$search_dir" >"$all_skills"
+    outside_plugins "$plugins_file" <"$all_skills" >"$tmpfile"
   else
     discover_skill_files "$search_dir" >"$tmpfile"
   fi
@@ -2809,7 +2848,7 @@ main() {
   # Handle --list flag
   if [[ -n "$list_only" ]]; then
     if [[ -n "$plugins_file" ]]; then
-      list_plugins "$search_dir" "$repo" "$plugins_file" "$tmpfile"
+      list_plugins "$search_dir" "$repo" "$plugins_file" "$tmpfile" "$all_skills"
     else
       list_skills "$search_dir" "$repo"
     fi
@@ -2820,7 +2859,7 @@ main() {
   local skip_skills=""
   if [[ -n "$plugins_file" ]]; then
     if [[ -z "$install_all" && ${#selected_plugins[@]} -eq 0 ]]; then
-      list_plugins "$search_dir" "$repo" "$plugins_file" "$tmpfile"
+      list_plugins "$search_dir" "$repo" "$plugins_file" "$tmpfile" "$all_skills"
       echo ""
       rm -f "$tmpfile"
       die "Please specify which plugins to install using --plugin or --all, or only skills with --no-plugin"

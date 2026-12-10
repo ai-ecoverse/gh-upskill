@@ -517,6 +517,64 @@ t_invalid_names() {
   test -f D/a/plugin.json || fail "valid one-letter name refused"
 }
 
+scaled_repo() {
+  local n="$1" i src="$TMP/scale-src-$1"
+  rm -rf "$FIX/scale$n" "$src"
+  mkdir -p "$src"
+  printf '{\n  "name": "scale"\n}\n' > "$src/plugin.json"
+  printf '{\n  "mcpServers": {"scale": {"url": "https://scale.example.test/mcp"}}\n}\n' > "$src/mcp.json"
+  for ((i = 1; i <= n; i++)); do
+    mkdir -p "$src/skills/s$i/scripts"
+    printf -- '---\nname: s%s\ndescription: |\n  Skill %s\n  in two lines\n---\ns\n' "$i" "$i" > "$src/skills/s$i/SKILL.md"
+    printf '#!/usr/bin/env bash\necho %s\n' "$i" > "$src/skills/s$i/scripts/run.sh"
+    chmod 755 "$src/skills/s$i/scripts/run.sh"
+    printf 'notes %s\n' "$i" > "$src/skills/s$i/notes.txt"
+  done
+  mkrepo "scale$n" "$C1" "$src"
+}
+
+counted() {
+  local log="$1" bin="$TMP/bin-count" f
+  shift
+  if [[ ! -d "$bin" ]]; then
+    mkdir -p "$bin"
+    for f in "$TMP/bin"/* "$TMP/bin-jq"/*; do
+      printf '#!%s\nprintf "%%s\\n" %s >> "%sCOUNT_LOG"\nexec %s "%s@"\n' "$(command -v bash)" "${f##*/}" '$' "$f" '$' > "$bin/${f##*/}"
+      chmod +x "$bin/${f##*/}"
+    done
+  fi
+  : > "$log"
+  COUNT_LOG="$log" PATH="$bin" "$UPSKILL" "$@"
+}
+
+t_constant_processes() {
+  local n flow small large
+  scaled_repo 3
+  scaled_repo 30
+  for flow in list no-plugin-list plugin skill; do
+    for n in 3 30; do
+      rm -rf "D$n"
+      : > "$FIX/batches"
+      case "$flow" in
+        list) counted "count-$flow-$n" "test/scale$n" --list > "list-$n.log" ;;
+        no-plugin-list) counted "count-$flow-$n" "test/scale$n" --no-plugin --list > "skills-$n.log" ;;
+        plugin) counted "count-$flow-$n" "test/scale$n" --plugin scale --dest "D$n" 2> /dev/null ;;
+        skill) counted "count-$flow-$n" "test/scale$n" --skill s2 --dest "D$n" 2> /dev/null ;;
+      esac
+      [[ "$(wc -l < "$FIX/batches" | tr -d ' ')" -le 2 ]] || fail "$flow on $n skills downloaded in more than two curl batches"
+    done
+    small=$(wc -l < "count-$flow-3" | tr -d ' ')
+    large=$(wc -l < "count-$flow-30" | tr -d ' ')
+    [[ "$small" -eq "$large" ]] || fail "$flow: $small processes for 3 skills, $large for 30: $(sort "count-$flow-30" | uniq -c | tr -s ' \n' ' ')"
+    [[ "$(grep -c '^curl$' "count-$flow-30")" -le 5 ]] || fail "$flow: more than five curl processes"
+  done
+  has list-30.log "    s30 (skills/s30/SKILL.md)"
+  has skills-30.log "Skill 30 in two lines"
+  has skills-30.log "Found 30 skill(s)"
+  test -x D30/s2/scripts/run.sh || fail "run.sh lost its mode"
+  [[ "$(find D30 -name SKILL.md | wc -l | tr -d ' ')" -eq 1 ]] || fail "--skill installed more than one skill"
+}
+
 for mode in api zip; do
   check "spec plugin installs unchanged with a plugin marker" "$mode" t_spec_install
   check "vendor-layout plugin (.grok-plugin, .mcp.json)" "$mode" t_vendor_install
@@ -535,6 +593,7 @@ check "outdated, update, list, info in ~/.agents/plugins" zip t_default_location
 check "unmarked plugin folder: skip, or replace with --force" api t_unmarked_and_force
 check "invalid manifest names are refused" api t_invalid_names
 check "plugin and skill on the same destination folder are refused" api t_collision
+check "process count does not grow with the number of skills" api t_constant_processes
 
 echo ""
 echo "$PASSED passed, ${#FAILED[@]} failed"
