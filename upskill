@@ -91,9 +91,11 @@ Note: You can specify a branch inline with owner/repo@branch syntax.
 
       In seven (Emscripten or SLICC_PAGE_LOOPBACK set), defaults to ~/.pi/agent/skills.
       --dest overrides this default.
-      Uses curl + jq and GitHub REST trees/files when git, gh, tar or unzip is missing.
-      Without jq, unzip-based installs remain available.
-      Otherwise downloads ZIP archives and falls back to gh repo clone.
+      Downloads a tarball from codeload.github.com when tar and gzip are available, else
+      a ZIP archive when unzip is; neither uses the GitHub API rate limit. Where neither
+      works (seven's page cannot reach codeload), uses curl + jq: two GitHub API requests
+      for the file list, and the files from raw.githubusercontent.com. Falls back to
+      gh repo clone when none of these is available.
 
       Every install writes a .upskill marker (source, path, resolved commit, files) into
       the skill folder. Reinstalling over a marked folder updates it in place: new files
@@ -121,6 +123,9 @@ require_cmd() {
 }
 
 cleanup() {
+  if [[ -n "${_UPS_AUTH_FILE:-}" ]]; then
+    rm -f "$_UPS_AUTH_FILE" || true
+  fi
   if [[ -n "${_UPS_TMPDIR:-}" && -d "${_UPS_TMPDIR}" ]]; then
     rm -rf "${_UPS_TMPDIR}" || true
   fi
@@ -131,50 +136,89 @@ trap cleanup EXIT
 
 _GITHUB_TOKEN=""
 _GITHUB_TOKEN_LOADED=""
+_GITHUB_TOKEN_FROM=""
 
 load_github_token() {
   [[ -z "$_GITHUB_TOKEN_LOADED" ]] || return 0
-  local token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
-  if [[ -z "$token" ]] && command -v gh >/dev/null 2>&1; then
-    token=$(gh auth token 2>/dev/null) || true
+  local token="" from=""
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    token="$GITHUB_TOKEN" from=GITHUB_TOKEN
+  elif [[ -n "${GH_TOKEN:-}" ]]; then
+    token="$GH_TOKEN" from=GH_TOKEN
+  elif command -v gh >/dev/null 2>&1; then
+    token=$(gh auth token 2>/dev/null) || token=""
+    from="gh auth token"
   fi
-  _GITHUB_TOKEN="${token:-}"
+  if [[ "$token" =~ [[:space:][:cntrl:]] ]]; then
+    printf 'Warning: ignoring the token from %s: it contains whitespace or control characters.\n' "$from" >&2
+    token=""
+  fi
+  _GITHUB_TOKEN="$token"
+  _GITHUB_TOKEN_FROM="$from"
   _GITHUB_TOKEN_LOADED=1
 }
 
+github_token() {
+  load_github_token
+  if [[ -n "$_GITHUB_TOKEN" && -n "${_UPS_TMPDIR:-}" && -e "$_UPS_TMPDIR/token-rejected" ]]; then
+    _GITHUB_TOKEN=""
+  fi
+  [[ -z "${_GITHUB_ANON:-}" ]] || return 1
+  [[ -n "$_GITHUB_TOKEN" ]]
+}
+
+github_host() {
+  case "$1" in
+    https://api.github.com/* | https://codeload.github.com/* | https://raw.githubusercontent.com/* | https://github.com/*) return 0 ;;
+  esac
+  return 1
+}
+
+github_auth_header() {
+  _UPS_AUTH_FILE=""
+  github_token || return 0
+  _UPS_AUTH_FILE=$(umask 077 && mktemp) || die "Could not create a private temporary file"
+  printf 'Authorization: Bearer %s\n' "$_GITHUB_TOKEN" >"$_UPS_AUTH_FILE"
+}
+
+github_token_rejected() {
+  printf 'Warning: GitHub rejected the token from %s (HTTP %s); continuing without it. Check GITHUB_TOKEN/GH_TOKEN or run: gh auth login\n' "${_GITHUB_TOKEN_FROM:-the environment}" "$1" >&2
+  _GITHUB_TOKEN=""
+  if [[ -n "${_UPS_TMPDIR:-}" && -d "$_UPS_TMPDIR" ]]; then
+    : >"$_UPS_TMPDIR/token-rejected"
+  fi
+}
+
 github_curl() {
-  # Wrapper around curl that adds GitHub auth headers and returns HTTP status.
-  # Usage: github_curl [-o output_file] <url>
-  # Sets _GITHUB_CURL_STATUS to the HTTP status code.
-  # Sets _GITHUB_CURL_BODY to the response body (unless -o is used).
   local output_file=""
   if [[ "${1:-}" == "-o" ]]; then
     output_file="$2"
     shift 2
   fi
-  local url="$1"
-  load_github_token
-  local token="$_GITHUB_TOKEN"
-
-  local -a curl_args=(-sS -L -w '%{http_code}')
-  curl_args+=(-H 'User-Agent: gh-upskill')
-  curl_args+=(-H "Accept: ${2:-application/vnd.github+json}")
-  if [[ -n "$token" ]]; then
-    curl_args+=(-H "Authorization: Bearer ${token}")
+  local url="$1" accept="${2:-application/vnd.github+json}" body
+  local -a base_args=(-sS -L -g -w '%{http_code}' -H 'User-Agent: gh-upskill' -H "Accept: ${accept}")
+  local -a curl_args=("${base_args[@]}")
+  _UPS_AUTH_FILE=""
+  if github_host "$url"; then
+    github_auth_header
+    [[ -z "$_UPS_AUTH_FILE" ]] || curl_args+=(-H "@$_UPS_AUTH_FILE")
   fi
-
-  local tmpbody
-  tmpbody=$(mktemp)
-
-  if [[ -n "$output_file" ]]; then
-    # Download to file; capture status from stderr trick
-    _GITHUB_CURL_STATUS=$(curl "${curl_args[@]}" -o "$output_file" "$url" 2>/dev/null) || true
-    _GITHUB_CURL_BODY=""
-  else
-    _GITHUB_CURL_STATUS=$(curl "${curl_args[@]}" -o "$tmpbody" "$url" 2>/dev/null) || true
-    _GITHUB_CURL_BODY=$(cat "$tmpbody")
+  body="$output_file"
+  [[ -n "$body" ]] || body=$(mktemp)
+  _GITHUB_CURL_STATUS=$(curl "${curl_args[@]}" -o "$body" "$url" 2>/dev/null) || true
+  if [[ -n "$_UPS_AUTH_FILE" ]]; then
+    rm -f "$_UPS_AUTH_FILE"
+    _UPS_AUTH_FILE=""
+    if [[ "$_GITHUB_CURL_STATUS" == 401 ]]; then
+      github_token_rejected 401
+      _GITHUB_CURL_STATUS=$(curl "${base_args[@]}" -o "$body" "$url" 2>/dev/null) || true
+    fi
   fi
-  rm -f "$tmpbody"
+  _GITHUB_CURL_BODY=""
+  if [[ -z "$output_file" ]]; then
+    _GITHUB_CURL_BODY=$(cat "$body")
+    rm -f "$body"
+  fi
 }
 
 handle_github_error() {
@@ -182,9 +226,8 @@ handle_github_error() {
   # $1: HTTP status code
   # $2: response body (optional)
   local status="$1"
-  local body="${2:-}"
-  load_github_token
-  local token="$_GITHUB_TOKEN"
+  local body="${2:-}" token=""
+  if github_token; then token=1; fi
 
   case "$status" in
     000|"")
@@ -220,6 +263,17 @@ handle_github_error() {
   esac
 }
 
+batch_run() {
+  local IFS=$' \t\n' k="$1"
+  shift
+  local -a cmd=("${@:1:k}")
+  shift "$k"
+  while [[ $# -gt 0 ]]; do
+    "${cmd[@]}" "${@:1:256}"
+    shift $(($# < 256 ? $# : 256))
+  done
+}
+
 github_api_request() {
   github_curl "$@"
   if [[ ! "$_GITHUB_CURL_STATUS" =~ ^2 ]]; then
@@ -231,15 +285,15 @@ github_api_request() {
 }
 
 api_fetch() {
-  local prefix="$1" first="${2:-}" plugins="${3:-}" w="$_UPS_API_WORK" n bad rc=0 i path target
+  local prefix="$1" first="${2:-}" plugins="${3:-}" w="$_UPS_API_WORK" n bad i path target
   local -a files=()
-  n=$(UPS_PREFIX="$prefix" UPS_SRC="$_UPS_API_SRC" awk -F '\t' -v first="$first" -v plugins="$plugins" -v cfg="$w/curl.cfg" -v xl="$w/exec.list" -v fl="$w/plain.list" -v ll="$w/link.list" -v dl="$w/dirs.list" -v bl="$w/batch.list" -v seen_file="$w/fetched.list" '
+  n=$(UPS_PREFIX="$prefix" UPS_SRC="$_UPS_API_SRC" awk -F '\t' -v first="$first" -v plugins="$plugins" -v cfg="$w/curl.cfg" -v xl="$w/exec.list" -v fl="$w/plain.list" -v ll="$w/link.list" -v dl="$w/dirs.list" -v bl="$w/batch.list" -v am="$w/api.map" -v seen_file="$w/fetched.list" '
 BEGIN {
   prefix = ENVIRON["UPS_PREFIX"]
   src = ENVIRON["UPS_SRC"]
   while ((getline p < seen_file) > 0) seen[p] = 1
   close(seen_file)
-  printf "" > cfg; printf "" > xl; printf "" > fl; printf "" > ll; printf "" > dl; printf "" > bl
+  printf "" > cfg; printf "" > xl; printf "" > fl; printf "" > ll; printf "" > dl; printf "" > bl; printf "" > am
 }
 $1 == "D" && first == "" && index($2, prefix) == 1 { print src "/" $2 > dl; next }
 $1 != "B" || err != "" { next }
@@ -260,21 +314,30 @@ prefix != "" && index($3, prefix) != 1 { next }
   if (sub(/\/[^\/]*$/, "", d) && !(d in made)) { made[d] = 1; print src "/" d > dl }
   print $3 > bl
   print "url = " $4 "\noutput = " $5 > cfg
+  print src "/" $3 "\t" $7 "\t" $5 > am
   n++
 }
 END { if (err != "") print "E" err; else print n + 0 }' "$w/tree.tsv")
   [[ "$n" != E* ]] || die "${n#E}"
   IFS=$'\n' read -r -d '' -a files <"$w/dirs.list" || true
-  for ((i = 0; i < ${#files[@]}; i += 256)); do mkdir -p "${files[@]:i:256}"; done
+  batch_run 2 mkdir -p ${files[@]+"${files[@]}"}
   files=()
   [[ "$n" -gt 0 ]] || return 0
-  load_github_token
-  local -a args=(-sS -L -g -K "$w/curl.cfg" -w '%{http_code} %{filename_effective}\n' -H 'User-Agent: gh-upskill' -H 'Accept: application/vnd.github.raw+json')
-  [[ -z "$_GITHUB_TOKEN" ]] || args+=(-H "Authorization: Bearer ${_GITHUB_TOKEN}")
-  curl --parallel --parallel-max 8 "${args[@]}" >"$w/curl.out" 2>/dev/null || rc=$?
-  if [[ $rc -eq 2 ]]; then
-    curl "${args[@]}" >"$w/curl.out" 2>/dev/null || true
+  github_auth_header
+  local -a args=(-sS -L -g -w '%{http_code} %{filename_effective}\n' -H 'User-Agent: gh-upskill' -H 'Accept: application/vnd.github.raw+json')
+  [[ -z "$_UPS_AUTH_FILE" ]] || args+=(-H "@$_UPS_AUTH_FILE")
+  api_batch "$w/curl.cfg" "$w/curl.out" "${args[@]}"
+  n=$(awk -v cfg="$w/api.cfg" '
+BEGIN { printf "" > cfg }
+FNR == NR { s = index($0, " "); if (substr($0, 1, s - 1) ~ /^2/) ok[substr($0, s + 1)] = 1; next }
+!($1 in ok) { print "url = " $2 "\noutput = " $3 > cfg; n++ }
+END { print n + 0 }' "$w/curl.out" FS='\t' "$w/api.map")
+  if [[ "$n" -gt 0 ]]; then
+    log "raw.githubusercontent.com did not serve $n file(s); fetching them through the GitHub API ..."
+    api_batch "$w/api.cfg" "$w/curl.out" "${args[@]}"
   fi
+  [[ -z "$_UPS_AUTH_FILE" ]] || rm -f "$_UPS_AUTH_FILE"
+  _UPS_AUTH_FILE=""
   bad=$(awk -v n="$n" '$1 !~ /^2/ { print; bad = 1; exit } { ok++ } END { if (!bad && ok < n) print "000 " }' "$w/curl.out")
   if [[ -n "$bad" ]]; then
     local body=""
@@ -283,10 +346,10 @@ END { if (err != "") print "E" err; else print n + 0 }' "$w/tree.tsv")
     handle_github_error "${bad%% *}" "$body"
   fi
   IFS=$'\n' read -r -d '' -a files <"$w/exec.list" || true
-  for ((i = 0; i < ${#files[@]}; i += 256)); do chmod 755 "${files[@]:i:256}"; done
+  batch_run 2 chmod 755 ${files[@]+"${files[@]}"}
   files=()
   IFS=$'\n' read -r -d '' -a files <"$w/plain.list" || true
-  for ((i = 0; i < ${#files[@]}; i += 256)); do chmod 644 "${files[@]:i:256}"; done
+  batch_run 2 chmod 644 ${files[@]+"${files[@]}"}
   files=()
   IFS=$'\n' read -r -d '' -a files <"$w/link.list" || true
   for path in ${files[@]+"${files[@]}"}; do
@@ -301,12 +364,21 @@ END { if (err != "") print "E" err; else print n + 0 }' "$w/tree.tsv")
   cat "$w/batch.list" >>"$w/fetched.list"
 }
 
+api_batch() {
+  local cfg="$1" out="$2" rc=0
+  shift 2
+  curl --parallel --parallel-max 8 -K "$cfg" "$@" >"$out" 2>/dev/null || rc=$?
+  if [[ $rc -eq 2 ]]; then
+    curl -K "$cfg" "$@" >"$out" 2>/dev/null || true
+  fi
+}
+
 api_discard_batch() {
   local -a batch=()
   local i
   IFS=$'\n' read -r -d '' -a batch <"$_UPS_API_WORK/batch.list" || true
   for ((i = 0; i < ${#batch[@]}; i++)); do batch[i]="$_UPS_API_SRC/${batch[i]}"; done
-  for ((i = 0; i < ${#batch[@]}; i += 256)); do rm -f "${batch[@]:i:256}"; done
+  batch_run 2 rm -f ${batch[@]+"${batch[@]}"}
 }
 
 download_api_repository() {
@@ -317,22 +389,20 @@ download_api_repository() {
   _UPS_API_SRC="$3"
   _UPS_API_WORK="${_UPS_API_SRC%/*}"
   _UPS_API_TREE="$_UPS_API_WORK/tree.json"
-  if [[ -z "$ref" ]]; then
-    github_api_request "https://api.github.com/repos/$_UPS_API_REPO"
-    ref=$(printf '%s' "$_GITHUB_CURL_BODY" | jq -er '.default_branch')
-  fi
-  encoded=$(jq -rn --arg ref "$ref" '$ref | @uri')
-  log "Downloading GitHub tree for $_UPS_API_REPO (ref: $ref) ..."
+  encoded=$(jq -rn --arg ref "${ref:-HEAD}" '$ref | @uri')
+  log "Downloading GitHub tree for $_UPS_API_REPO (ref: ${ref:-default branch}) ..."
   github_api_request "https://api.github.com/repos/$_UPS_API_REPO/commits/$encoded"
   _UPS_API_SHA=$(printf '%s' "$_GITHUB_CURL_BODY" | jq -er '.sha')
   github_api_request -o "$_UPS_API_TREE" "https://api.github.com/repos/$_UPS_API_REPO/git/trees/$_UPS_API_SHA?recursive=1"
   jq -r --arg repo "$_UPS_API_REPO" --arg sha "$_UPS_API_SHA" --arg src "$_UPS_API_SRC" '
 def cfg: "\"" + (gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\"";
-def url: if .mode == "120000" then "https://api.github.com/repos/\($repo)/git/blobs/\(.sha)" else "https://api.github.com/repos/\($repo)/contents/\(.path | split("/") | map(@uri) | join("/"))?ref=\($sha)" end;
+def epath: .path | split("/") | map(@uri) | join("/");
+def url: "https://raw.githubusercontent.com/\($repo)/\($sha)/\(epath)";
+def api: if .mode == "120000" then "https://api.github.com/repos/\($repo)/git/blobs/\(.sha)" else "https://api.github.com/repos/\($repo)/contents/\(epath)?ref=\($sha)" end;
 def first: if .path | test("(^|/)SKILL\\.md$") then "1" elif .path | test("(^|/)(plugin|mcp|\\.mcp)\\.json$") then "2" else "0" end;
 if .truncated != false or (.tree | type) != "array" then "E\tGitHub tree is truncated or invalid; narrow the repository or use the ZIP/clone path."
 elif any(.tree[]; (.path | type) != "string" or (.path | test("(^/|(^|/)\\.\\.?(/|$)|[\u0000-\u001f|])"))) then "E\tUnsafe path in GitHub tree."
-else "V", (.tree[] | if .type == "tree" then "D\t\(.path)" elif .type == "blob" then ["B", (.mode // ""), .path, (url | cfg), ($src + "/" + .path | cfg), first] | join("\t") else empty end)
+else "V", (.tree[] | if .type == "tree" then "D\t\(.path)" elif .type == "blob" then ["B", (.mode // ""), .path, (url | cfg), ($src + "/" + .path | cfg), first, (api | cfg)] | join("\t") else empty end)
 end' "$_UPS_API_TREE" >"$_UPS_API_WORK/tree.tsv" || true
   status=$(UPS_SUB="$sub_path" UPS_SRC="$_UPS_API_SRC" awk -F '\t' -v dl="$_UPS_API_WORK/dirs.list" '
 BEGIN { sub_path = ENVIRON["UPS_SUB"]; src = ENVIRON["UPS_SRC"]; printf "" > dl }
@@ -347,15 +417,8 @@ END {
   mkdir -p "$_UPS_API_SRC"
   : >"$_UPS_API_WORK/fetched.list"
   IFS=$'\n' read -r -d '' -a dirs <"$_UPS_API_WORK/dirs.list" || true
-  for ((i = 0; i < ${#dirs[@]}; i += 256)); do mkdir -p "${dirs[@]:i:256}"; done
+  batch_run 2 mkdir -p ${dirs[@]+"${dirs[@]}"}
   api_fetch "${sub_path:+$sub_path/}" 1 "$plugins"
-}
-
-download_api_skill() {
-  local prefix="${1#"$_UPS_API_SRC"}"
-  prefix="${prefix#/}"
-  [[ -z "$prefix" ]] || prefix+="/"
-  api_fetch "$prefix"
 }
 
 copy_tree() {
@@ -662,9 +725,9 @@ apply_skill_modes() {
     if [[ -x "$dir/$rel" ]]; then execs+=("$dir/$rel"); else plain+=("$dir/$rel"); fi
   done <"$3"
   [[ ! -f "$dir/$MARKER_FILE" ]] || plain+=("$dir/$MARKER_FILE")
-  for ((i = 0; i < ${#dirs[@]}; i += 256)); do chmod "$dmode" "${dirs[@]:i:256}"; done
-  for ((i = 0; i < ${#execs[@]}; i += 256)); do chmod "$xmode" "${execs[@]:i:256}"; done
-  for ((i = 0; i < ${#plain[@]}; i += 256)); do chmod "$fmode" "${plain[@]:i:256}"; done
+  batch_run 2 chmod "$dmode" ${dirs[@]+"${dirs[@]}"}
+  batch_run 2 chmod "$xmode" ${execs[@]+"${execs[@]}"}
+  batch_run 2 chmod "$fmode" ${plain[@]+"${plain[@]}"}
 }
 
 place_skill() {
@@ -823,9 +886,7 @@ copy_skill() {
     return 1
   fi
 
-  if [[ -n "${_UPS_API_TREE:-}" ]]; then
-    download_api_skill "$skill_dir"
-  fi
+  [[ -z "${_UPS_LAZY:-}" ]] || source_fetch_dir "$skill_dir"
 
   [[ -d "$target" ]] || log "${prefix}Installing skill: $skill_name"
   place_skill "$skill_dir" "$target" "$force" "$prefix" "$skill_name" || return 1
@@ -1242,9 +1303,7 @@ copy_plugin() {
     log "${prefix}Skipped plugin: $name (already exists; no $MARKER_FILE marker, use --force to replace)"
     return 1
   fi
-  if [[ -n "${_UPS_API_TREE:-}" ]]; then
-    download_api_skill "$root"
-  fi
+  [[ -z "${_UPS_LAZY:-}" ]] || source_fetch_dir "$root"
   [[ -d "$target" ]] || log "${prefix}Installing plugin: $name"
   mkdir -p "$dest_dir"
   place_skill "$root" "$target" "$force" "$prefix" "$name" plugin || return 1
@@ -2132,105 +2191,220 @@ cmd_search() {
 
 # --- GitHub source download ---
 
-use_api_download() {
-  # The REST path is used when unzip is missing, or when jq is available but
-  # git, gh or tar is not (e.g. the SLICC kernel).
-  ! command -v unzip >/dev/null 2>&1 || {
-    command -v jq >/dev/null 2>&1 && {
-      ! command -v git >/dev/null 2>&1 || ! command -v gh >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1
-    }
-  }
+archive_urls() {
+  local ref="$2" base="https://codeload.github.com/${_UPS_SRC_REPO}/$1" enc="" part rest
+  if [[ -z "$ref" ]]; then
+    _UPS_ARCHIVE_URLS=("$base/HEAD")
+    return 0
+  fi
+  rest="$ref"
+  while [[ -n "$rest" ]]; do
+    part="${rest%%/*}"
+    if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+    enc+="${enc:+/}$(urlencode "$part")"
+  done
+  _UPS_ARCHIVE_URLS=("$base/refs/heads/$enc" "$base/refs/tags/$enc" "$base/$enc")
+}
+
+archive_download() {
+  local kind="$1" ref="$2" file="$3" url body
+  archive_urls "$kind" "$ref"
+  for url in "${_UPS_ARCHIVE_URLS[@]}"; do
+    github_curl -o "$file" "$url"
+    if [[ "$_GITHUB_CURL_STATUS" =~ ^2 ]]; then
+      return 0
+    fi
+    if [[ "$_GITHUB_CURL_STATUS" == 404 || "$_GITHUB_CURL_STATUS" == 401 ]] && github_token; then
+      local status="$_GITHUB_CURL_STATUS"
+      _GITHUB_ANON=1 github_curl -o "$file" "$url"
+      if [[ "$_GITHUB_CURL_STATUS" =~ ^2 ]]; then
+        github_token_rejected "$status"
+        return 0
+      fi
+    fi
+    case "$_GITHUB_CURL_STATUS" in
+      404) ;;
+      401 | 403 | 429)
+        body=$(cat "$file" 2>/dev/null) || body=""
+        rm -f "$file"
+        handle_github_error "$_GITHUB_CURL_STATUS" "$body"
+        ;;
+      000 | 502 | "")
+        rm -f "$file"
+        return 1
+        ;;
+      *)
+        log "codeload.github.com answered HTTP $_GITHUB_CURL_STATUS for $url"
+        rm -f "$file"
+        return 1
+        ;;
+    esac
+  done
+  rm -f "$file"
+  log "No $kind archive of $_UPS_SRC_REPO${ref:+ at $ref} on codeload.github.com (HTTP 404)"
+  return 2
+}
+
+source_check_links() {
+  local root="$1" link target links
+  links=$(find "$root" -type l) || die "Could not inspect $root"
+  [[ -n "$links" ]] || return 0
+  while IFS= read -r link; do
+    target=$(readlink "$link") || target=""
+    if [[ -z "$target" || "$target" == /* || "$target" =~ (^|/)\.\.(/|$) ]]; then
+      printf '%s\n' "${link#"$root"/}"
+      return 1
+    fi
+  done <<<"$links"
 }
 
 try_zip_download() {
-  # $1: ref, $2: work dir. Unpacks into $_UPS_SRC_ROOT and records the commit
-  # GitHub stores as the archive comment in _UPS_SRC_SHA.
-  local dl_ref="$1" work="$2" zip_url
-  local zip_file="$work/repo.zip"
-  # Try refs/heads/ first, then refs/tags/, then raw ref (for commits)
-  local -a url_patterns=(
-    "https://codeload.github.com/${_UPS_SRC_REPO}/zip/refs/heads/${dl_ref}"
-    "https://codeload.github.com/${_UPS_SRC_REPO}/zip/refs/tags/${dl_ref}"
-    "https://codeload.github.com/${_UPS_SRC_REPO}/zip/${dl_ref}"
-  )
-
-  for zip_url in "${url_patterns[@]}"; do
-    log "Downloading ZIP: $zip_url"
-    github_curl -o "$zip_file" "$zip_url"
-
-    # Check for HTTP errors
-    if [[ "$_GITHUB_CURL_STATUS" =~ ^2 ]]; then
-      # Success - proceed to unzip
-      break
-    elif [[ "$_GITHUB_CURL_STATUS" == "404" ]]; then
-      rm -f "$zip_file"
-      continue  # try next URL pattern
-    elif [[ "$_GITHUB_CURL_STATUS" == "429" || "$_GITHUB_CURL_STATUS" == "403" || "$_GITHUB_CURL_STATUS" == "401" ]]; then
-      # Read error body before removing
-      local err_body=""
-      if [[ -f "$zip_file" ]]; then
-        err_body=$(cat "$zip_file")
-      fi
-      rm -f "$zip_file"
-      handle_github_error "$_GITHUB_CURL_STATUS" "$err_body"
-    else
-      rm -f "$zip_file"
-      continue
-    fi
-  done
-
-  # Check if we got a successful download
-  if [[ ! -f "$zip_file" ]] || [[ ! "$_GITHUB_CURL_STATUS" =~ ^2 ]]; then
+  local ref="$1" work="$2" zip_file entries comment top_dir bad
+  zip_file="$work/repo.zip"
+  archive_download zip "$ref" "$zip_file" || return $?
+  if ! entries=$(unzip -l "$zip_file" 2>/dev/null | awk 'NR>3 && /^[ ]*[0-9]/ {print $NF}'); then
+    rm -f "$zip_file"
     return 1
   fi
-
-  # Unzip and strip top-level directory prefix
-  if command -v unzip >/dev/null 2>&1; then
-    # Zip-slip protection: check entries before extracting
-    local entries
-    entries=$(unzip -l "$zip_file" 2>/dev/null | awk 'NR>3 && /^[ ]*[0-9]/ {print $NF}') || return 1
-    if printf '%s\n' "$entries" | grep -qE '(^|/)\.\.(/|$)'; then
-      log "Warning: ZIP archive contains path traversal entries, skipping"
-      rm -f "$zip_file"
-      return 1
-    fi
-    local comment
-    comment=$(unzip -z "$zip_file" 2>/dev/null | tail -n 1) || comment=""
-    if [[ "$comment" =~ ^[0-9a-f]{40}$ ]]; then
-      _UPS_SRC_SHA="$comment"
-    fi
-    unzip -q "$zip_file" -d "$work/unzipped" 2>/dev/null || return 1
-  else
+  if grep -qE '(^|/)\.\.(/|$)' <<<"$entries"; then
+    log "Warning: ZIP archive contains path traversal entries, skipping"
     rm -f "$zip_file"
-    if command -v gh >/dev/null 2>&1; then
-      return 1
-    fi
-    die "unzip is required for ZIP-based downloads and gh is not installed for fallback cloning"
+    return 1
   fi
-
-  # GitHub ZIPs have a single top-level dir: {repo}-{branch}/
-  local top_dir
+  comment=$(unzip -z "$zip_file" 2>/dev/null | tail -n 1) || comment=""
+  if [[ "$comment" =~ ^[0-9a-f]{40}$ ]]; then
+    _UPS_SRC_SHA="$comment"
+  fi
+  if ! unzip -q "$zip_file" -d "$work/unzipped" 2>/dev/null; then
+    rm -rf "$work/unzipped" "$zip_file"
+    _UPS_SRC_SHA=""
+    return 1
+  fi
   top_dir=$(find "$work/unzipped" -mindepth 1 -maxdepth 1 -type d | head -n1)
   if [[ -z "$top_dir" ]]; then
+    _UPS_SRC_SHA=""
     return 1
   fi
   mv "$top_dir" "$_UPS_SRC_ROOT"
   rm -rf "$work/unzipped" "$zip_file"
-  return 0
+  bad=$(source_check_links "$_UPS_SRC_ROOT") || die "Unsafe symbolic link in repository: $bad"
 }
 
-resolve_default_branch() {
-  # Use GitHub API to resolve the default branch
-  github_curl "https://api.github.com/repos/${_UPS_SRC_REPO}"
-  if [[ "$_GITHUB_CURL_STATUS" =~ ^2 ]]; then
-    local default_branch
-    default_branch=$(printf '%s' "$_GITHUB_CURL_BODY" | grep -o '"default_branch": *"[^"]*"' | head -1 | sed 's/.*: *"//;s/"$//')
-    if [[ -n "$default_branch" ]]; then
-      printf '%s' "$default_branch"
-      return 0
-    fi
+try_tar_download() {
+  local ref="$1" work="$2" file top
+  file="$work/repo.tar.gz"
+  archive_download tar.gz "$ref" "$file" || return $?
+  _UPS_SRC_SHA=$(gzip -dc "$file" 2>/dev/null | head -c 1024 | tr '\0' '\n' | sed -n 's/^[0-9]* comment=\([0-9a-f]\{40\}\)$/\1/p' | head -n 1) || true
+  [[ "$_UPS_SRC_SHA" =~ ^[0-9a-f]{40}$ ]] || _UPS_SRC_SHA=""
+  if ! tar -tzf "$file" >"$work/tar.names" 2>/dev/null; then
+    log "Could not read the tarball of $_UPS_SRC_REPO"
+    rm -f "$file" "$work/tar.names"
+    _UPS_SRC_SHA=""
+    return 1
   fi
-  return 1
+  top=$(awk -v out="$work/tar.list" '
+BEGIN { printf "" > out }
+$0 == "pax_global_header" { next }
+{
+  if (top == "") {
+    top = $0
+    sub(/\/.*$/, "", top)
+    if (top == "" || top == "." || top == "..") { bad = 1; exit }
+  }
+  if (index($0, top "/") != 1) { bad = 1; exit }
+  rel = substr($0, length(top) + 2)
+  if (rel == "") next
+  type = "F"
+  if (rel ~ /\/$/) { type = "D"; rel = substr(rel, 1, length(rel) - 1) }
+  if (rel ~ /(^\/|(^|\/)\.\.?(\/|$)|\/\/|[|]|[[:cntrl:]])/ || (rel in seen)) { bad = 1; exit }
+  seen[rel] = type
+  print type "\t" rel > out
+}
+END {
+  if (bad || top == "") { print "E"; exit }
+  for (p in seen) {
+    if (seen[p] != "F") continue
+    d = p
+    while (sub(/\/[^\/]*$/, "", d)) if ((d in seen) && seen[d] == "F") { print "E"; exit }
+  }
+  print top
+}' "$work/tar.names")
+  rm -f "$work/tar.names"
+  [[ "$top" != E ]] || die "Unsafe path in GitHub archive."
+  _UPS_TAR_FILE="$file" _UPS_TAR_WORK="$work" _UPS_TAR_TOP="$top"
+  : >"$work/tar.done"
+  printf '%s\n' "$top" >"$work/tar.top"
+}
+
+tar_fetch() {
+  local prefix="$1" first="${2:-}" plugins="${3:-}" w="$_UPS_TAR_WORK" root="$_UPS_SRC_ROOT" n i bad
+  local -a files=()
+  n=$(UPS_PREFIX="$prefix" UPS_SRC="$root" UPS_TOP="$_UPS_TAR_TOP" awk -F '\t' -v first="$first" -v plugins="$plugins" -v want="$w/tar.want" -v bl="$w/batch.list" -v dl="$w/dirs.list" -v done_file="$w/tar.done" '
+BEGIN {
+  prefix = ENVIRON["UPS_PREFIX"]; src = ENVIRON["UPS_SRC"]; top = ENVIRON["UPS_TOP"]
+  while ((getline p < done_file) > 0) seen[p] = 1
+  close(done_file)
+  printf "" > want; printf "" > bl; printf "" > dl
+}
+prefix != "" && index($2, prefix) != 1 { next }
+$1 == "D" { if (first == "") print src "/" $2 > dl; next }
+($2 in seen) { next }
+first != "" && $2 !~ /(^|\/)SKILL\.md$/ && (plugins == "" || $2 !~ /(^|\/)(plugin|mcp|\.mcp)\.json$/) { next }
+{ print top "/" $2 > want; print $2 > bl; n++ }
+END { print n + 0 }' "$w/tar.list")
+  IFS=$'\n' read -r -d '' -a files <"$w/dirs.list" || true
+  batch_run 2 mkdir -p ${files[@]+"${files[@]}"}
+  files=()
+  [[ "$n" -gt 0 ]] || return 0
+  mkdir -p "$root"
+  if ! tar -xzf "$_UPS_TAR_FILE" -C "$root" --strip-components=1 -T "$w/tar.want" 2>/dev/null; then
+    tar_discard_batch
+    die "Could not extract the tarball of $_UPS_SRC_REPO"
+  fi
+  if ! bad=$(source_check_links "$root"); then
+    tar_discard_batch
+    die "Unsafe symbolic link in repository: $bad"
+  fi
+  find "$root" -type f -perm -100 -exec chmod 755 {} +
+  find "$root" -type f ! -perm -100 -exec chmod 644 {} +
+  cat "$w/batch.list" >>"$w/tar.done"
+}
+
+tar_discard_batch() {
+  local -a batch=()
+  local i
+  IFS=$'\n' read -r -d '' -a batch <"$_UPS_TAR_WORK/batch.list" || true
+  for ((i = 0; i < ${#batch[@]}; i++)); do batch[i]="$_UPS_SRC_ROOT/${batch[i]}"; done
+  batch_run 2 rm -f ${batch[@]+"${batch[@]}"}
+}
+
+tar_prepare_source() {
+  local sub_path="$1" plugins="$2" w="$_UPS_TAR_WORK" i
+  local -a dirs=()
+  _UPS_LAZY=tar
+  mkdir -p "$_UPS_SRC_ROOT"
+  if [[ -n "$sub_path" ]]; then
+    UPS_SUB="$sub_path" UPS_SRC="$_UPS_SRC_ROOT" awk -F '\t' -v dl="$w/dirs.list" '
+BEGIN { sub_path = ENVIRON["UPS_SUB"]; src = ENVIRON["UPS_SRC"]; printf "" > dl }
+$1 == "D" { if ($2 == sub_path) found = 1; d[++n] = $2 }
+END {
+  if (found) print src "/" sub_path > dl
+  else for (i = 1; i <= n; i++) print src "/" d[i] > dl
+}' "$w/tar.list"
+    IFS=$'\n' read -r -d '' -a dirs <"$w/dirs.list" || true
+    batch_run 2 mkdir -p ${dirs[@]+"${dirs[@]}"}
+  fi
+  tar_fetch "${sub_path:+$sub_path/}" 1 "$plugins"
+}
+
+source_fetch_dir() {
+  local prefix="${1#"$_UPS_SRC_ROOT"}"
+  prefix="${prefix#/}"
+  [[ -z "$prefix" ]] || prefix+="/"
+  case "${_UPS_LAZY:-}" in
+    api) api_fetch "$prefix" ;;
+    tar) tar_fetch "$prefix" ;;
+  esac
 }
 
 fetch_github_source() {
@@ -2239,46 +2413,38 @@ fetch_github_source() {
   # Sets _UPS_SRC_REPO, _UPS_SRC_ROOT and _UPS_SRC_SHA (the resolved commit,
   # empty only when it cannot be determined).
   _UPS_SRC_REPO="$1"
-  local branch="$2" sub_path="$3" work="$4" plugins="${5:-}" zip_ok=""
+  local branch="$2" sub_path="$3" work="$4" plugins="${5:-}" got="" missing="" rc
   _UPS_SRC_ROOT="$work/src"
   _UPS_SRC_SHA=""
   _UPS_API_TREE=""
+  _UPS_LAZY=""
   mkdir -p "$work"
 
-  if use_api_download; then
+  if command -v tar >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1; then
+    log "Downloading $_UPS_SRC_REPO${branch:+ (ref: $branch)} as a tarball ..."
+    rc=0
+    try_tar_download "$branch" "$work" || rc=$?
+    case "$rc" in
+      0) got=tar ;;
+      2) missing=1 ;;
+    esac
+  fi
+  if [[ -z "$got" && -z "$missing" ]] && command -v unzip >/dev/null 2>&1; then
+    log "Downloading $_UPS_SRC_REPO${branch:+ (ref: $branch)} as ZIP ..."
+    rc=0
+    try_zip_download "$branch" "$work" || rc=$?
+    case "$rc" in
+      0) got=zip ;;
+      2) missing=1 ;;
+    esac
+  fi
+  if [[ -z "$got" ]] && command -v jq >/dev/null 2>&1; then
     download_api_repository "$_UPS_SRC_REPO" "$branch" "$_UPS_SRC_ROOT" "$sub_path" "$plugins"
     _UPS_SRC_SHA="$_UPS_API_SHA"
-    zip_ok=1
-  elif [[ -n "$branch" ]]; then
-    log "Downloading $_UPS_SRC_REPO (ref: $branch) as ZIP ..."
-    if try_zip_download "$branch" "$work"; then
-      zip_ok=1
-    fi
-  else
-    log "Downloading $_UPS_SRC_REPO as ZIP ..."
-    # Try to resolve default branch via API first
-    local resolved_branch
-    if resolved_branch=$(resolve_default_branch); then
-      log "Resolved default branch: $resolved_branch"
-      if try_zip_download "$resolved_branch" "$work"; then
-        zip_ok=1
-      fi
-    fi
-    # Fall back to trying common branch names
-    if [[ -z "$zip_ok" ]]; then
-      if try_zip_download "main" "$work"; then
-        zip_ok=1
-      elif try_zip_download "master" "$work"; then
-        zip_ok=1
-      fi
-    fi
+    _UPS_LAZY=api
+    got=api
   fi
-
-  # Fall back to gh repo clone if ZIP download failed
-  if [[ -z "$zip_ok" ]]; then
-    log "ZIP download failed, falling back to gh repo clone ..."
-    require_cmd gh
-    require_cmd git
+  if [[ -z "$got" ]] && command -v gh >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
     if [[ -n "$branch" ]]; then
       log "Cloning $_UPS_SRC_REPO (branch: $branch) ..."
       gh repo clone "$_UPS_SRC_REPO" "$_UPS_SRC_ROOT" -- -b "$branch" --depth 1 >/dev/null
@@ -2287,9 +2453,13 @@ fetch_github_source() {
       gh repo clone "$_UPS_SRC_REPO" "$_UPS_SRC_ROOT" -- --depth 1 >/dev/null
     fi
     _UPS_SRC_SHA=$(git -C "$_UPS_SRC_ROOT" rev-parse HEAD 2>/dev/null) || _UPS_SRC_SHA=""
+    got=clone
+  fi
+  if [[ -z "$got" ]]; then
+    [[ -z "$missing" ]] || die "Repository not found: $_UPS_SRC_REPO${branch:+ at $branch}. Check the name, the ref and permissions."
+    die "Could not download $_UPS_SRC_REPO. Check network access; upskill needs tar and gzip, unzip, or jq."
   fi
 
-  # Archives without a commit comment: ask the API (best effort).
   if [[ -z "$_UPS_SRC_SHA" ]]; then
     if [[ "$branch" =~ ^[0-9a-f]{40}$ ]]; then
       _UPS_SRC_SHA="$branch"
@@ -2300,6 +2470,7 @@ fetch_github_source() {
       fi
     fi
   fi
+  [[ "$got" != tar ]] || tar_prepare_source "$sub_path" "$plugins"
 }
 
 urlencode() {
@@ -2542,12 +2713,16 @@ update_one() {
   fi
   work="$_UPS_TMPDIR/cache-$index"
   if [[ -f "$work/sha" && -d "$work/src" ]]; then
-    _UPS_SRC_REPO="$source" _UPS_SRC_ROOT="$work/src" _UPS_API_TREE=""
+    _UPS_SRC_REPO="$source" _UPS_SRC_ROOT="$work/src" _UPS_API_TREE="" _UPS_LAZY=""
     _UPS_SRC_SHA=""
     read -r _UPS_SRC_SHA <"$work/sha" || true
     if [[ -f "$work/tree.tsv" ]]; then
-      _UPS_API_REPO="$source" _UPS_API_SRC="$work/src" _UPS_API_WORK="$work" _UPS_API_TREE="$work/tree.json" _UPS_API_SHA="$_UPS_SRC_SHA"
+      _UPS_API_REPO="$source" _UPS_API_SRC="$work/src" _UPS_API_WORK="$work" _UPS_API_TREE="$work/tree.json" _UPS_API_SHA="$_UPS_SRC_SHA" _UPS_LAZY=api
       api_fetch "${path:+$path/}" 1 "$plugins"
+    elif [[ -f "$work/tar.top" ]]; then
+      _UPS_TAR_FILE="$work/repo.tar.gz" _UPS_TAR_WORK="$work" _UPS_LAZY=tar
+      read -r _UPS_TAR_TOP <"$work/tar.top" || true
+      tar_fetch "${path:+$path/}" 1 "$plugins"
     fi
   else
     fetch_github_source "$source" "$ref" "$path" "$work" "$plugins"
@@ -2774,7 +2949,7 @@ main() {
   require_cmd curl
 
   local user_dest="$dest_path"
-  if [[ -z "$dest_path" ]] && { [[ -n "${SLICC_PAGE_LOOPBACK:-}" ]] || [[ "$(uname -s 2>/dev/null)" == Emscripten ]]; }; then
+  if [[ -z "$dest_path" ]] && { [[ -n "${SLICC_PAGE_LOOPBACK:-}" ]] || [[ "$(uname -sm 2>/dev/null)" =~ (Emscripten|wasm32) ]]; }; then
     dest_path="$HOME/.pi/agent/skills"
   fi
 
@@ -2904,6 +3079,10 @@ main() {
     fi
     rm -f "$tmpfile"
     exit 0
+  fi
+
+  if [[ -n "$install_all" && "${_UPS_LAZY:-}" == tar ]]; then
+    source_fetch_dir "$search_dir"
   fi
 
   local skip_skills=""

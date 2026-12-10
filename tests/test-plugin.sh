@@ -107,7 +107,7 @@ case "$url" in
           fi ;;
         /commits/*)
           ref="${rest#/commits/}"
-          [[ "$ref" != main ]] || ref=$head_sha
+          [[ "$ref" != main && "$ref" != HEAD ]] || ref=$head_sha
           if [[ -d "$R/commits/$ref" ]]; then printf '{"sha":"%s"}' "$ref" > "$output"
           else printf '{"message":"No commit found"}' > "$output"; status=422; fi ;;
         /git/trees/*)
@@ -128,7 +128,17 @@ case "$url" in
         *) printf '{"message":"unexpected URL"}' > "$output"; status=404 ;;
       esac
     fi ;;
-  https://codeload.github.com/test/*/zip/refs/heads/main)
+  https://raw.githubusercontent.com/test/*)
+    rest="${url#https://raw.githubusercontent.com/test/}"; repo="${rest%%/*}"; rest="${rest#*/}"; ref="${rest%%/*}"; path="${rest#*/}"
+    if [[ -n "${FAIL_ONCE:-}" && "$repo/$path" == "$FAIL_ONCE" && ! -e "$FIXTURES/failed-once-raw" ]]; then
+      : > "$FIXTURES/failed-once-raw"
+      printf 'Server Error' > "$output"; status=500
+    elif [[ -f "$FIXTURES/$repo/commits/$ref/$path" ]]; then
+      cat "$FIXTURES/$repo/commits/$ref/$path" > "$output"
+    else
+      printf '404: Not Found' > "$output"; status=404
+    fi ;;
+  https://codeload.github.com/test/*/zip/HEAD | https://codeload.github.com/test/*/zip/refs/heads/main)
     repo="${url#https://codeload.github.com/test/}"; repo="${repo%%/*}"
     if [[ -d "$FIXTURES/$repo" ]]; then printf '%s %s' "$repo" "$(cat "$FIXTURES/$repo/head")" > "$output"
     else printf 'Not Found' > "$output"; status=404; fi ;;
@@ -542,9 +552,10 @@ t_update_cache_key() {
 t_update_after_failed_download() {
   up test/spec --plugin acme.tools --dest D
   up test/spec --skill deploy --dest D
-  rm -f "$FIX/failed-once"
+  rm -f "$FIX/failed-once" "$FIX/failed-once-raw"
   if FAIL_ONCE=spec/skills/deploy/scripts/rollback.sh up update --all --force --dest D > upd.log 2>&1; then fail "update with a failed download succeeded"; fi
-  test -e "$FIX/failed-once" || fail "the failing download was never requested"
+  test -e "$FIX/failed-once-raw" || fail "the failing raw download was never requested"
+  test -e "$FIX/failed-once" || fail "the failing download was never retried through the API"
   has upd.log "HTTP 500"
   cmp "$SRC/spec/skills/deploy/scripts/rollback.sh" D/deploy/scripts/rollback.sh || fail "the skill got the failed download"
   lacks D/deploy/scripts/rollback.sh "Server Error"

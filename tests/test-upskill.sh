@@ -10,6 +10,7 @@ bash "$ROOT_DIR/tests/test-portable.sh"
 bash "$ROOT_DIR/tests/test-frontmatter.sh"
 bash "$ROOT_DIR/tests/test-update.sh"
 bash "$ROOT_DIR/tests/test-plugin.sh"
+bash "$ROOT_DIR/tests/test-transport.sh"
 
 if ! require_cmd curl; then
   echo "SKIP: curl not installed" >&2

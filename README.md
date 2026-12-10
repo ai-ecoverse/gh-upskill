@@ -127,7 +127,7 @@ Every install writes a `.upskill` marker into the skill folder. It uses the form
 }
 ```
 
-- `sha` is the commit the files came from. upskill reads it from the REST API, from the commit GitHub stores as the ZIP archive comment, or from the clone. It is never a branch name.
+- `sha` is the commit the files came from. upskill reads it from the tarball's header, from the commit GitHub stores as the ZIP archive comment, from the REST API, or from the clone. It is never a branch name.
 - `ref` is recorded only when you pass `--branch` or `owner/repo@ref`. Updates then follow that ref; without it they follow the default branch.
 - `files` lists every path upskill wrote, relative to the skill folder.
 - ClawHub installs record `"kind": "clawhub"`, `"source": "<owner>/<slug>"` and the published version as `"release"`.
@@ -238,11 +238,11 @@ This is useful for compatibility with tools that expect skills in different loca
 
 ## How it works
 
-1. With git, gh, tar and unzip available, downloads a ZIP archive and falls back to `gh repo clone` if needed.
-2. When any of those tools is missing and `jq` is available (or `unzip` is unavailable), uses `curl` and `jq` with GitHub's recursive git trees API to discover `**/SKILL.md` and plugin manifests. Downloads `SKILL.md`, `plugin.json`, `mcp.json` and `.mcp.json` for discovery, then the selected skills' files individually through the contents API, pinned to the resolved commit. No archive extraction or git is needed. Desktop installations with `unzip` but no `jq` retain the ZIP path.
+1. With `tar` and `gzip`, downloads the repository's tarball from `codeload.github.com` and reads the commit from its header: no GitHub API request at all. It unpacks the `SKILL.md` files and plugin manifests to list them, then only the skills and plugins it installs. Without them but with `unzip`, it downloads the ZIP archive instead. Neither needs `gh`, `git` or `jq`.
+2. Where codeload can't be reached (seven's page transport has no CORS access to it), uses `curl` and `jq`: two API requests, one for the commit and one for GitHub's recursive git tree, then the `SKILL.md` files and plugin manifests for discovery and the selected skills' files from `raw.githubusercontent.com`, pinned to the resolved commit. Files that raw doesn't serve (for example in a private repository) are fetched through the contents API. Listing `adobe/skills` takes 2 API requests this way instead of 260. Without any of these tools, it falls back to `gh repo clone`.
 3. Copies selected skill directories and plugin folders, including hidden files and executable modes, to the destination, and writes a `.upskill` marker with the source, path, resolved commit and installed files. If the destination already has a marker, upskill updates it in place instead.
 
-Authentication uses `GITHUB_TOKEN`, then `GH_TOKEN`, then `gh auth token` if available. This supports private repositories and higher API rate limits. Errors distinguish rate limits from permission failures. The REST path rejects truncated trees and unsafe paths instead of installing an incomplete or unsafe skill. Symbolic links with absolute targets or `..` components are rejected. ClawHub's ZIP downloads still require `unzip`; Tessl skills that resolve to GitHub can use the REST path.
+Authentication uses `GITHUB_TOKEN`, then `GH_TOKEN`, then `gh auth token` if available. This supports private repositories and higher API rate limits. The token is sent only to GitHub's own hosts, from a temporary file only the user can read, never on the command line. When GitHub rejects it, upskill says so once and carries on without it, which still works for public repositories. Errors distinguish rate limits from permission failures, and a repository or ref that doesn't exist is reported as such. Truncated trees and unsafe paths in the tree or an archive are rejected instead of installing an incomplete or unsafe skill. Symbolic links with absolute targets or `..` components are rejected. ClawHub's ZIP downloads still require `unzip`; Tessl skills that resolve to GitHub can use the REST path.
 
 ### seven / SLICC kernel
 
@@ -270,7 +270,7 @@ The package gives the SLICC kernel `upskill` and `gh-upskill` as `slicc.commands
 command -v upskill || curl -fsSL https://raw.githubusercontent.com/ai-ecoverse/gh-upskill/main/install.sh | bash
 ```
 
-Seven is detected when `uname -s` reports `Emscripten`, or when `SLICC_PAGE_LOOPBACK` is set. The installer then defaults to `$PNPM_HOME/bin`; if `PNPM_HOME` is absent it uses `~/.local/share/pnpm/bin` and checks that directory is on PATH. Explicit `--prefix` and `--bin-dir` keep their usual meaning, and install a copy even when seven ships one.
+Seven is detected when `uname -s` or `uname -m` reports `Emscripten` or `wasm32`, or when `SLICC_PAGE_LOOPBACK` is set. The installer then defaults to `$PNPM_HOME/bin`; if `PNPM_HOME` is absent it uses `~/.local/share/pnpm/bin` and checks that directory is on PATH. Explicit `--prefix` and `--bin-dir` keep their usual meaning, and install a copy even when seven ships one.
 
 In this environment upskill defaults to `~/.pi/agent/skills/<name>/SKILL.md`, including with `-g`. `--dest` or `--dest-path` overrides that default. `list`, `info` and `read` include pi's user skills and `.pi/skills`; pi loads project skills only in trusted folders. The destination also works explicitly outside seven:
 
@@ -278,7 +278,7 @@ In this environment upskill defaults to `~/.pi/agent/skills/<name>/SKILL.md`, in
 upskill adobe/helix-website --skill "Searching AEM Documentation" --dest "$HOME/.pi/agent/skills"
 ```
 
-Without slicc-node, seven reaches the web through the page's fetch, so `raw.githubusercontent.com` and `api.github.com` must answer with CORS headers; both provide them. Other sources may need the local proxy. Set `GITHUB_TOKEN` or `GH_TOKEN` in the shell for private repositories and to avoid GitHub's [60 requests per hour unauthenticated limit](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), shared by originating IP address.
+Seven ships `tar` and `gzip`, so with slicc-extension or a linked slicc upskill downloads a tarball and uses no API quota. Through the page's own fetch, codeload sends no CORS headers; the refused request falls through quietly to the API tree and `raw.githubusercontent.com`, which both answer with CORS headers. Other sources may need the local proxy. Set `GITHUB_TOKEN` or `GH_TOKEN` in the shell for private repositories and to avoid GitHub's [60 requests per hour unauthenticated limit](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), shared by originating IP address.
 
 ### Claude Code auto-detection
 
@@ -292,8 +292,8 @@ Using `--dest-path` disables this auto-detection — skills are only installed t
 ## Development
 
 - Lint: `make lint` (shellcheck)
-- Test: `make test` (portable fixtures, offline marker/update fixtures in `tests/test-update.sh`, offline Agent Plugin fixtures in `tests/test-plugin.sh` and `tests/fixtures/plugin-repos`, plus network integration tests). `UPSKILL=/path/to/upskill bash tests/test-update.sh` (or `tests/test-plugin.sh`) runs those tests against another build.
-- Kernel: `bash tests/test-kernel.sh` (Node 24+, npm and network required). Runs actual WASM bash, coreutils, curl, jq, sed, gawk, grep and findutils through the Node kernel entry, with no Chrome harness. It serves the checkout's installer/scripts through the test transport so PR changes are exercised, then installs a public skill from the real GitHub API. It also installs `ai-ecoverse/skills`' slack skill at `1fd7a31` into `/usr/share/skills` with a SLICC 6-style marker and state files, then checks `outdated` and `update`. CI supplies `GH_TOKEN` for API limits; a local shell can supply either token variable.
+- Test: `make test` (portable fixtures, offline marker/update fixtures in `tests/test-update.sh`, offline Agent Plugin fixtures in `tests/test-plugin.sh` and `tests/fixtures/plugin-repos`, offline download paths in `tests/test-transport.sh` with request counts per host, plus network integration tests). `UPSKILL=/path/to/upskill bash tests/test-update.sh` (or `tests/test-plugin.sh`) runs those tests against another build.
+- Kernel: `bash tests/test-kernel.sh` (Node 24+, npm and network required). Runs actual WASM bash, coreutils, curl, jq, sed, gawk, grep, findutils, tar and gzip (seven's base tool set) through the Node kernel entry, with no Chrome harness. It serves the checkout's installer/scripts through the test transport so PR changes are exercised, then installs public skills from real GitHub, counting requests per host: the installs make no API request, and with codeload refused as in seven's page an install makes two. It also installs `ai-ecoverse/skills`' slack skill at `1fd7a31` with a SLICC 6-style marker and state files, then checks `outdated` and `update`. CI supplies `GH_TOKEN` for API limits; a local shell can supply either token variable.
 - Package: `bash tests/test-package.sh` (part of `make test`; Node and npm). Packs the npm package and checks what it ships, that both bins are executable bash scripts, that `prepack` writes the package's version into `upskill` (`scripts/stamp-version.sh`; a checkout's `0.0.0` stays unstamped), and that `npm install -g` runs both.
 - Package in the kernel: `bash tests/test-package-kernel.sh` (Node 24+, npm and network required). Installs the packed package with seven's `wasi-pnpm` (`pnpm add -g`) in slicc-kernel and runs `upskill` and `gh-upskill` from `$PNPM_HOME/bin` and `/usr/bin`, then from a tools root as seven installs it (root-owned `/usr/bin/upskill`), and checks that `install.sh` leaves a preinstalled `upskill` alone.
 - CI runs lint, shell tests and the kernel tests on pushes/PRs to `main`.

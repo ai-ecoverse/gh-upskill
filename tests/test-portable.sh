@@ -50,6 +50,7 @@ while [[ $# -gt 0 ]]; do
       case "$2" in
         Accept:*) accept="$2" ;;
         Authorization:*) auth="$2" ;;
+        @*) auth=$(cat "${2#@}") ;;
       esac
       shift 2 ;;
     -w) write_status=1; shift 2 ;;
@@ -72,15 +73,15 @@ case "${API_SCENARIO:-}:$url" in
   *:*/repos/test/repo) printf '{"default_branch":"feature/portable"}' > "$output" ;;
   *:*/commits/*) printf '{"sha":"commit-sha"}' > "$output" ;;
   *:*/git/trees/*) cat "$FIXTURES/tree.json" > "$output" ;;
-  *:*/contents/other/SKILL.md*) printf '%s\n' '---' 'name: other' '---' > "$output" ;;
-  *:*/contents/*SKILL.md*) cat "$FIXTURES/SKILL.md" > "$output" ;;
-  *:*/contents/*data.bin*) printf '\000\001\377' > "$output" ;;
-  *:*/contents/*run.sh*) printf '#!/usr/bin/env bash\necho portable\n' > "$output" ;;
-  *:*/contents/*.hidden*) printf 'hidden\n' > "$output" ;;
-  *:*/git/blobs/link-sha) printf 'run.sh' > "$output" ;;
+  *:https://raw.githubusercontent.com/test/repo/commit-sha/other/SKILL.md) printf '%s\n' '---' 'name: other' '---' > "$output" ;;
+  *:https://raw.githubusercontent.com/test/repo/commit-sha/*SKILL.md) cat "$FIXTURES/SKILL.md" > "$output" ;;
+  *:https://raw.githubusercontent.com/test/repo/commit-sha/*data.bin) printf '\000\001\377' > "$output" ;;
+  *:https://raw.githubusercontent.com/test/repo/commit-sha/*run.sh) printf '#!/usr/bin/env bash\necho portable\n' > "$output" ;;
+  *:https://raw.githubusercontent.com/test/repo/commit-sha/*.hidden) printf 'hidden\n' > "$output" ;;
+  *:https://raw.githubusercontent.com/test/repo/commit-sha/skills/demo/link) printf 'run.sh' > "$output" ;;
   *) printf '{"message":"unexpected URL"}' > "$output"; status=404 ;;
 esac
-if [[ "$url" == */contents/* || "$url" == */git/blobs/* ]]; then
+if [[ "$url" == https://raw.githubusercontent.com/test/* ]]; then
   [[ "$accept" == 'Accept: application/vnd.github.raw+json' ]] || exit 1
 fi
 if [[ -n "$write_status" ]]; then printf '%s' "$status"; fi
@@ -108,8 +109,8 @@ grep -q '"link"' "$TMP/installed/demo/.upskill"
 grep -q 'test/repo@commit-' "$TMP/marker-list.log"
 "$ROOT_DIR/upskill" info demo --dest "$TMP/installed" > "$TMP/marker-info.log"
 grep -q 'Installed from: github:test/repo' "$TMP/marker-info.log"
-grep -q '/commits/feature%2Fportable' "$FIXTURES/requests"
-if grep -q '/contents/other/' "$FIXTURES/requests"; then echo 'FAIL: downloaded unselected skill files'; exit 1; fi
+grep -q '/commits/HEAD$' "$FIXTURES/requests"
+if grep -q -e '/repos/test/repo$' -e '/contents/' -e '/git/blobs/' -e '/other/' "$FIXTURES/requests"; then echo 'FAIL: unneeded or per-file API requests'; exit 1; fi
 SLICC_PAGE_LOOPBACK=1 "$ROOT_DIR/upskill" test/repo@main --skill demo
 SLICC_PAGE_LOOPBACK=1 "$ROOT_DIR/upskill" read demo > "$TMP/read.log"
 grep -q 'Portable fixture' "$TMP/read.log"
