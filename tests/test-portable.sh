@@ -140,7 +140,7 @@ grep -q 'skills/demo' "$TMP/missing.log"
 : > "$FIXTURES/requests"
 if "$ROOT_DIR/upskill" search portable > "$TMP/search-plain.log" 2>&1; then echo 'FAIL: search without SLICC should not find ecoverse'; exit 1; fi
 if grep -q 'ai-ecoverse/skills' "$FIXTURES/requests"; then echo 'FAIL: ecoverse searched outside SLICC'; exit 1; fi
-grep -q 'Both registries failed' "$TMP/search-plain.log"
+grep -q 'Tessl registry unavailable' "$TMP/search-plain.log"
 SLICC_PAGE_LOOPBACK=1 "$ROOT_DIR/upskill" search "portable fixture" > "$TMP/search-slicc.log" 2>&1
 grep -Eq '^  demo +\[ecoverse\] +ai-ecoverse/skills$' "$TMP/search-slicc.log"
 grep -q 'upskill ai-ecoverse/skills --skill <name>' "$TMP/search-slicc.log"
