@@ -71,7 +71,7 @@ upskill only copies files. It writes no MCP client configuration, starts no serv
 | `read <name>` | Print the SKILL.md content of a locally installed skill |
 | `outdated [--dest D]` | List installed skills and plugins whose source has newer commits for their path |
 | `update <name>... \| --all [--dest D] [--force]` | Update installed skills and plugins in place from their recorded source |
-| `search <query>` | Search ClawHub and Tessl skill registries |
+| `search <query>` | Search ClawHub and Tessl skill registries; in SLICC or with a `jsh` runtime, [ai-ecoverse/skills](https://github.com/ai-ecoverse/skills) too, listed first |
 
 ```
 upskill list                        # Show local skills
@@ -190,6 +190,7 @@ What differs in seven:
 
 - **Destination:** skills default to `~/.pi/agent/skills/<name>/`, also with `-g`; `--dest` overrides it. `list`, `info` and `read` include pi's skill folders.
 - **Downloads:** seven ships `tar` and `gzip`, but the page's fetch can't reach codeload (no CORS), so upskill falls back quietly to the API tree and `raw.githubusercontent.com`. Set `GITHUB_TOKEN` or `GH_TOKEN` for private repositories and to avoid GitHub's [60 requests per hour unauthenticated limit](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api).
+- **Search:** `upskill search` also searches [ai-ecoverse/skills](https://github.com/ai-ecoverse/skills) by name and description and lists its matches first, as `[ecoverse]`, since those skills are written for SLICC. The same happens on any host with [slicc-jsh](https://github.com/ai-ecoverse/slicc-jsh)'s `jsh` on `PATH`.
 - **`install.sh`** is for other hosts. In seven it installs nothing when `/usr/bin/upskill` exists, so a user's copy never shadows the one `sudo` runs. In an older seven without it, it installs into `$PNPM_HOME/bin`.
 - **Kernel commands:** the package declares `upskill` and `gh-upskill` as `slicc.commands` (`kernel/upskill.mjs`, which runs the bash script), so `pnpm add -g @ai-ecoverse/gh-upskill` works in the kernel too. See [slicc-kernel: Commands](https://github.com/ai-ecoverse/slicc-kernel#commands).
 
