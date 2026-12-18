@@ -127,31 +127,19 @@ case "$url" in
     cat "$FIXTURES/commits/$ref/$path" > "$output" ;;
   https://codeload.github.com/test/repo/zip/HEAD | https://codeload.github.com/test/repo/zip/refs/heads/main)
     printf '%s' "$head_sha" > "$output" ;;
-  */api/v1/download\?*)
-    printf 'clawhub-zip' > "$output" ;;
-  */api/v1/skills/demo*)
-    printf '{"skill":{"slug":"demo"},"latestVersion":{"version":"%s"}}' "$(cat "$FIXTURES/clawhub-latest")" > "$output" ;;
   *) printf '{"message":"unexpected URL"}' > "$output"; status=404 ;;
 esac
 if [[ -n "$write_status" ]]; then printf '%s' "$status"; fi
 CURL
 
 # Fake unzip: the "archive" is a file holding a commit sha (GitHub ZIPs carry
-# the commit sha as their archive comment); ClawHub archives come from a dir.
+# the commit sha as their archive comment).
 cat > "$TMP/bin-unzip/unzip" <<'UNZIP'
 #!/usr/bin/env bash
 set -e
 PATH="$HOST_PATH"
 mode="$1" zip="$2"
 content=$(cat "$zip")
-if [[ "$content" == clawhub-zip ]]; then
-  case "$mode" in
-    -l) printf '%s\n' 'Archive: x' ' Length Date Time Name' '------' '1 2026-01-01 00:00 SKILL.md' ;;
-    -z) printf 'Archive:  %s\n' "$zip" ;;
-    -q) mkdir -p "$4" && cp -R "$FIXTURES/clawhub/." "$4/" ;;
-  esac
-  exit 0
-fi
 case "$mode" in
   -l) printf '%s\n' 'Archive: x' ' Length Date Time Name' '------' '1 2026-01-01 00:00 repo-main/README.md' ;;
   -z) printf 'Archive:  %s\n%s\n' "$zip" "$content" ;;
@@ -410,19 +398,18 @@ t_update_errors() {
 }
 
 t_clawhub_marker() {
-  mkdir -p "$FIX/clawhub/scripts"
-  skill_md demo demo demo > "$FIX/clawhub/SKILL.md"
-  printf 'x\n' > "$FIX/clawhub/scripts/run.sh"
-  printf '{"ownerId":"o","slug":"demo","version":"1.2.0","publishedAt":1}\n' > "$FIX/clawhub/_meta.json"
-  printf '1.2.0' > "$FIX/clawhub-latest"
-  PATH="$ZIP_PATH:$TMP/bin-jq" "$UPSKILL" clawhub:someuser/demo --dest D
-  [[ "$(mjq .kind D/demo)" == clawhub ]] || fail "kind"
-  [[ "$(mjq .source D/demo)" == someuser/demo ]] || fail "source"
-  [[ "$(mjq .release D/demo)" == 1.2.0 ]] || fail "release"
-  test ! -e D/demo/_meta.json || fail "_meta.json copied"
-  printf '1.3.0' > "$FIX/clawhub-latest"
-  PATH="$ZIP_PATH:$TMP/bin-jq" "$UPSKILL" outdated --dest D > out.log
-  grep -Eq '^ *demo +1\.2\.0 +1\.3\.0' out.log || fail "clawhub outdated: $(cat out.log)"
+  # A skill an older upskill installed from ClawHub: list and info still show
+  # it, outdated and update say ClawHub is no longer supported.
+  mkdir -p D/demo
+  skill_md demo demo demo > D/demo/SKILL.md
+  printf '{"kind":"clawhub","source":"someuser/demo","skill":"demo","release":"1.2.0","version":1,"files":["SKILL.md"]}\n' > D/demo/.upskill
+  run list --dest D > list.log
+  grep -q 'clawhub:someuser/demo@1.2.0' list.log || fail "list: $(cat list.log)"
+  if run outdated --dest D > out.log 2> err.log; then fail "outdated should fail for a ClawHub skill"; fi
+  grep -q 'no longer supports' err.log || fail "outdated: $(cat err.log)"
+  if run update demo --dest D 2> err.log; then fail "update should fail for a ClawHub skill"; fi
+  grep -q 'no longer supports' err.log || fail "update: $(cat err.log)"
+  test -f D/demo/SKILL.md || fail "ClawHub skill removed"
 }
 
 check "marker written with the resolved sha" t_marker_resolved_sha
@@ -439,7 +426,7 @@ check "update downloads a repository once for all its skills" t_update_shares_do
 check "update keeps the skill folder's modes" t_update_keeps_folder_modes
 check "install takes the destination's modes" t_install_takes_destination_modes
 check "update argument errors" t_update_errors
-check "ClawHub marker and outdated" t_clawhub_marker
+check "ClawHub marker: listed, not updatable" t_clawhub_marker
 
 echo ""
 echo "$PASSED passed, ${#FAILED[@]} failed"

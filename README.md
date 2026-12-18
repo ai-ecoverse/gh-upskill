@@ -71,7 +71,7 @@ upskill only copies files. It writes no MCP client configuration, starts no serv
 | `read <name>` | Print the SKILL.md content of a locally installed skill |
 | `outdated [--dest D]` | List installed skills and plugins whose source has newer commits for their path |
 | `update <name>... \| --all [--dest D] [--force]` | Update installed skills and plugins in place from their recorded source |
-| `search <query>` | Search ClawHub and Tessl skill registries; in SLICC or with a `jsh` runtime, [ai-ecoverse/skills](https://github.com/ai-ecoverse/skills) too, listed first |
+| `search <query>` | Search the Tessl skill registry; in SLICC or with a `jsh` runtime, [ai-ecoverse/skills](https://github.com/ai-ecoverse/skills) too, listed first |
 
 ```
 upskill list                        # Show local skills
@@ -79,7 +79,7 @@ upskill info pdf                    # Show skill details
 upskill read pdf                    # Print SKILL.md content
 upskill outdated                    # Which installed skills are behind
 upskill update --all                # Update them in place
-upskill search "pdf converter"      # Search registries
+upskill search "pdf converter"      # Search for skills
 ```
 
 Without `--dest`, these look in the usual skill folders (`.agents/skills`, `.claude/skills`, `.pi/skills`, `~/.agents/skills`, `~/.claude/skills` and similar) and in `~/.agents/plugins`. With `--dest`, they look only in that folder.
@@ -114,14 +114,14 @@ Updated 1, up to date 0, failed 0.
 
 ### Install sources
 
-Besides GitHub repositories, skills can be installed from ClawHub and Tessl registries:
+Besides GitHub repositories, skills can be installed from the Tessl registry:
 
 ```
-upskill clawhub:tavily-search                # Install from ClawHub by slug
-upskill https://clawhub.ai/user/my-skill     # Install from ClawHub by URL
 upskill tessl:postgres-pro                   # Install from Tessl registry
 upskill anthropics/skills@main --list        # A branch, tag or commit (-b wins if both are given)
 ```
+
+ClawHub is no longer supported: `clawhub:` and `clawhub.ai` sources are refused. Skills an older upskill installed from ClawHub still show in `list` and `info`, but `outdated` and `update` can't check them; reinstall them from GitHub with `--force`.
 
 ### Filter by subfolder
 
@@ -218,4 +218,4 @@ Part of the **[AI Ecoverse](https://github.com/ai-ecoverse/.github)** - tools fo
 
 ## Acknowledgments
 
-Registry search, ClawHub/Tessl integration and ZIP-based installs were inspired by the upskill implementation in [slicc](https://github.com/ai-ecoverse/slicc).
+Registry search, Tessl integration and ZIP-based installs were inspired by the upskill implementation in [slicc](https://github.com/ai-ecoverse/slicc).

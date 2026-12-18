@@ -1,7 +1,7 @@
 {
   "name": "@ai-ecoverse/gh-upskill",
   "version": "0.0.0",
-  "description": "Install and update Agent Skills from GitHub, ClawHub or Tessl: upskill, also as the gh upskill extension",
+  "description": "Install and update Agent Skills from GitHub or Tessl: upskill, also as the gh upskill extension",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

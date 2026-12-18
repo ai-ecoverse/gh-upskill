@@ -10,7 +10,7 @@ ECOVERSE_SEARCH_LIMIT=10
 usage() {
   cat <<USAGE
 ${PROGRAM_NAME} ${VERSION}
-Install Agent Skills from GitHub, ClawHub, or Tessl registries, and Agent Plugins from GitHub.
+Install Agent Skills from GitHub or the Tessl registry, and Agent Plugins from GitHub.
 Implements the agentskills.io specification: https://agentskills.io
 and installs Agent Plugins (https://agent-plugins.org) as whole folders.
 
@@ -21,8 +21,6 @@ Usage:
   ${PROGRAM_NAME} read <name>
   ${PROGRAM_NAME} outdated [--dest <path>]
   ${PROGRAM_NAME} update <name>... | --all [--dest <path>] [--force]
-  ${PROGRAM_NAME} clawhub:<slug>
-  ${PROGRAM_NAME} https://clawhub.ai/<user>/<slug>
   ${PROGRAM_NAME} tessl:<name>
   ${PROGRAM_NAME} search <query>
 
@@ -32,17 +30,15 @@ Subcommands:
   read <name>                   Print the SKILL.md content of a locally installed skill
   outdated                      List installed skills and plugins whose source has newer commits for their path
   update <name>... | --all      Update installed skills and plugins in place from the source in their .upskill marker
-  search <query>                Search ClawHub and Tessl skill registries; in SLICC or
+  search <query>                Search the Tessl skill registry; in SLICC or
                                 with a jsh runtime, ai-ecoverse/skills first
 
 Install sources:
   owner/repo[@branch]           GitHub repository (default)
-  clawhub:<slug>                ClawHub skill by slug
-  https://clawhub.ai/u/slug     ClawHub skill by URL
   tessl:<name>                  Tessl registry skill (resolves to GitHub)
 
 Examples:
-  ${PROGRAM_NAME} search "pdf converter"                      # Search registries
+  ${PROGRAM_NAME} search "pdf converter"                      # Search for skills
   ${PROGRAM_NAME} list                                        # Show local skills
   ${PROGRAM_NAME} anthropics/skills --list
   ${PROGRAM_NAME} anthropics/skills --skill pdf --skill xlsx
@@ -55,8 +51,6 @@ Examples:
   ${PROGRAM_NAME} adobe/skills --plugin adobe-analytics      # One plugin by manifest name
   ${PROGRAM_NAME} fal-ai-community/fal-grok-plugin --list    # A plugin's skills and MCP servers
   ${PROGRAM_NAME} anthropics/skills --all --force     # Overwrite existing skills
-  ${PROGRAM_NAME} clawhub:tavily-search                      # Install from ClawHub
-  ${PROGRAM_NAME} https://clawhub.ai/user/my-skill           # Install from ClawHub URL
   ${PROGRAM_NAME} tessl:postgres-pro                         # Install from Tessl registry
   ${PROGRAM_NAME} info pdf                                   # Show skill details
   ${PROGRAM_NAME} read pdf                                   # Print SKILL.md content
@@ -444,8 +438,8 @@ copy_tree() {
 #   {"kind":"github","source":"owner/repo","skill":"name","path":"skills/name",
 #    "ref":"<only with --branch>","sha":"<resolved commit>","version":1,
 #    "installed":"<ISO-8601>","files":["SKILL.md",...]}
-# ClawHub installs use kind "clawhub" and record the published version as
-# "release". "files" lists what upskill wrote, relative to the skill folder:
+# Older upskill versions also wrote kind "clawhub" markers, with the published
+# version as "release"; list and info still show them. "files" lists what upskill wrote, relative to the skill folder:
 # an update may delete those files when upstream drops them, and never touches
 # anything else (skill state such as caches or credentials).
 
@@ -570,7 +564,7 @@ marker_valid() {
 }
 
 marker_label() {
-  # $1: skill dir. Prints e.g. "owner/repo@1fd7a31", "clawhub:slug@1.0.0" or "-".
+  # $1: skill dir. Prints e.g. "owner/repo@1fd7a31", "<kind>:slug@1.0.0" or "-".
   local m="$1/$MARKER_FILE" kind source sha release
   marker_valid "$m" || { printf -- '-'; return 0; }
   kind="$_UPS_M_KIND"
@@ -1853,86 +1847,6 @@ is_skill_installed() {
   return 1
 }
 
-CLAWHUB_API="https://wry-manatee-359.convex.site/api/v1"
-
-install_from_clawhub() {
-  # Install a skill from ClawHub by slug.
-  # $1: slug, $2: dest dir, $3: force flag, $4: owner handle (optional)
-  local slug="$1"
-  local dest_dir="$2"
-  local force="${3:-}"
-  local owner="${4:-}"
-  local target="$dest_dir/$slug"
-
-  require_cmd curl
-
-  # Without a marker, an existing folder is skipped unless --force
-  if [[ -d "$target" && -z "$force" ]] && ! marker_valid "$target/$MARKER_FILE"; then
-    log "Skipped skill: $slug (already exists, use --force to overwrite)"
-    return 0
-  fi
-
-  [[ -n "${_UPS_TMPDIR:-}" ]] || _UPS_TMPDIR=$(mktemp -d)
-  local work
-  work=$(mktemp -d "$_UPS_TMPDIR/clawhub.XXXXXX")
-  log "Downloading from ClawHub: $slug"
-
-  local zip_url="${CLAWHUB_API}/download?slug=${slug}${owner:+&ownerHandle=$owner}"
-  local zip_file="$work/clawhub.zip"
-
-  local http_status
-  http_status=$(curl -sS -L -w '%{http_code}' -o "$zip_file" "$zip_url" 2>/dev/null) || true
-
-  if [[ ! "$http_status" =~ ^2 ]]; then
-    die "ClawHub download failed (HTTP ${http_status}) for slug: $slug"
-  fi
-
-  # Unzip
-  if ! command -v unzip >/dev/null 2>&1; then
-    die "unzip is required for ClawHub downloads"
-  fi
-
-  # Zip-slip protection: list entries and reject path traversal
-  local entries
-  entries=$(unzip -l "$zip_file" 2>/dev/null | awk 'NR>3 && /^[ ]*[0-9]/ {print $NF}') || die "Failed to list ClawHub archive for: $slug"
-  if printf '%s\n' "$entries" | grep -qE '(^|/)\.\.(/|$)'; then
-    die "ClawHub archive contains path traversal entries, refusing to extract: $slug"
-  fi
-
-  unzip -q "$zip_file" -d "$work/clawhub_unzipped" 2>/dev/null || die "Failed to unzip ClawHub archive for: $slug"
-
-  local src_dir="$work/clawhub_unzipped"
-
-  # If there's a single top-level directory, descend into it
-  local top_count
-  top_count=$(find "$src_dir" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')
-  if [[ "$top_count" -eq 1 ]]; then
-    local single_dir
-    single_dir=$(find "$src_dir" -mindepth 1 -maxdepth 1 -type d | head -n1)
-    if [[ -n "$single_dir" ]]; then
-      src_dir="$single_dir"
-    fi
-  fi
-
-  # _meta.json carries the published version; it is not part of the skill
-  local release=""
-  if [[ -f "$src_dir/_meta.json" ]]; then
-    release=$(json_first_string version "$(cat "$src_dir/_meta.json")")
-    rm -f "$src_dir/_meta.json"
-  fi
-
-  mkdir -p "$dest_dir"
-  place_skill "$src_dir" "$target" "$force" "" "$slug" || return 0
-  write_marker "$target" clawhub "${owner:+$owner/}$slug" "$slug" "" "" "" "$release" "$_UPS_PLACED_FILES"
-  finish_skill "$target"
-
-  if [[ "$_UPS_PLACE_MODE" == updated ]]; then
-    log "Updated skill from ClawHub: $slug${release:+ ($release)} → $target"
-  else
-    log "Installed skill from ClawHub: $slug${release:+ ($release)} → $target"
-  fi
-}
-
 resolve_tessl_ref() {
   # Resolve a Tessl skill name to owner/repo and optional path.
   # $1: tessl name
@@ -2060,11 +1974,10 @@ cmd_search() {
   local encoded_query
   encoded_query=$(printf '%s' "$query" | sed 's/ /%20/g; s/!/%21/g; s/#/%23/g; s/&/%26/g; s/+/%2B/g')
 
-  local clawhub_url="https://wry-manatee-359.convex.site/api/v1/search?q=${encoded_query}"
   local tessl_url="https://api.tessl.io/experimental/search?q=${encoded_query}&contentType=skills&page%5Bsize%5D=20"
 
   # In SLICC or with a jsh runtime, also search ai-ecoverse/skills, whose
-  # skills are written for that runtime, in parallel with the registries.
+  # skills are written for that runtime, in parallel with Tessl.
   local ecoverse="" ecoverse_work="" ecoverse_tmp="" ecoverse_status="" ecoverse_pid=""
   if prefers_ecoverse_skills; then
     ecoverse=1
@@ -2079,66 +1992,15 @@ cmd_search() {
     ecoverse_pid=$!
   fi
 
-  # Query both registries in parallel
-  local clawhub_tmp tessl_tmp
-  clawhub_tmp=$(mktemp)
+  local tessl_tmp tessl_status
   tessl_tmp=$(mktemp)
-
-  local clawhub_status_tmp tessl_status_tmp
-  clawhub_status_tmp=$(mktemp)
-  tessl_status_tmp=$(mktemp)
-
-  (
-    local status
-    status=$(curl -sS -w '%{http_code}' -o "$clawhub_tmp" \
-      -H 'User-Agent: gh-upskill' \
-      -H 'Accept: application/json' \
-      "$clawhub_url" 2>/dev/null) || status="000"
-    printf '%s' "$status" > "$clawhub_status_tmp"
-  ) &
-  local clawhub_pid=$!
-
-  (
-    local status
-    status=$(curl -sS -w '%{http_code}' -o "$tessl_tmp" \
-      -H 'User-Agent: gh-upskill' \
-      -H 'Accept: application/json' \
-      "$tessl_url" 2>/dev/null) || status="000"
-    printf '%s' "$status" > "$tessl_status_tmp"
-  ) &
-  local tessl_pid=$!
-
-  wait "$clawhub_pid" 2>/dev/null || true
-  wait "$tessl_pid" 2>/dev/null || true
+  tessl_status=$(curl -sS -w '%{http_code}' -o "$tessl_tmp" \
+    -H 'User-Agent: gh-upskill' \
+    -H 'Accept: application/json' \
+    "$tessl_url" 2>/dev/null) || tessl_status="000"
   [[ -z "$ecoverse_pid" ]] || wait "$ecoverse_pid" 2>/dev/null || true
 
-  local clawhub_status tessl_status
-  clawhub_status=$(cat "$clawhub_status_tmp")
-  tessl_status=$(cat "$tessl_status_tmp")
-  rm -f "$clawhub_status_tmp" "$tessl_status_tmp"
-
-  local clawhub_ok="" tessl_ok=""
-  local clawhub_warn="" tessl_warn=""
-
-  # Parse ClawHub results
-  local -a ch_names=() ch_summaries=()
-  if [[ "$clawhub_status" =~ ^2 ]]; then
-    clawhub_ok=1
-    local ch_count
-    ch_count=$(jq -r '.results | length' "$clawhub_tmp" 2>/dev/null) || ch_count=0
-    local idx=0
-    while [[ $idx -lt $ch_count ]]; do
-      local slug display summary
-      slug=$(jq -r ".results[$idx].slug // .results[$idx].displayName // \"\"" "$clawhub_tmp" 2>/dev/null)
-      display=$(jq -r ".results[$idx].displayName // .results[$idx].slug // \"\"" "$clawhub_tmp" 2>/dev/null)
-      summary=$(jq -r ".results[$idx].summary // \"\"" "$clawhub_tmp" 2>/dev/null)
-      ch_names+=("${display:-$slug}")
-      ch_summaries+=("$summary")
-      idx=$((idx + 1))
-    done
-  else
-    clawhub_warn="ClawHub registry unavailable (HTTP ${clawhub_status})"
-  fi
+  local tessl_ok="" tessl_warn=""
 
   # Parse Tessl results
   local -a ts_names=() ts_descriptions=() ts_repos=() ts_scores=()
@@ -2173,7 +2035,7 @@ cmd_search() {
     tessl_warn="Tessl registry unavailable (HTTP ${tessl_status})"
   fi
 
-  rm -f "$clawhub_tmp" "$tessl_tmp"
+  rm -f "$tessl_tmp"
 
   # Parse ai-ecoverse/skills results
   local -a ec_names=() ec_descriptions=()
@@ -2194,25 +2056,22 @@ cmd_search() {
   fi
 
   # If every source failed, error out
-  if [[ -z "$clawhub_ok" && -z "$tessl_ok" && -z "$ecoverse_ok" ]]; then
+  if [[ -z "$tessl_ok" && -z "$ecoverse_ok" ]]; then
     if [[ -n "$ecoverse" ]]; then
-      die "All sources failed. ${ecoverse_warn}. ${clawhub_warn}. ${tessl_warn}."
+      die "All sources failed. ${ecoverse_warn}. ${tessl_warn}."
     fi
-    die "Both registries failed. ${clawhub_warn}. ${tessl_warn}."
+    die "${tessl_warn}."
   fi
 
   # Show warnings for partial failures
   if [[ -n "$ecoverse_warn" ]]; then
     printf 'Warning: %s\n' "$ecoverse_warn" >&2
   fi
-  if [[ -n "$clawhub_warn" ]]; then
-    printf 'Warning: %s\n' "$clawhub_warn" >&2
-  fi
   if [[ -n "$tessl_warn" ]]; then
     printf 'Warning: %s\n' "$tessl_warn" >&2
   fi
 
-  local total=$(( ${#ec_names[@]} + ${#ch_names[@]} + ${#ts_names[@]} ))
+  local total=$(( ${#ec_names[@]} + ${#ts_names[@]} ))
   printf 'Search results for "%s" (%d results):\n\n' "$query" "$total"
 
   if [[ "$total" -eq 0 ]]; then
@@ -2220,8 +2079,7 @@ cmd_search() {
     return 0
   fi
 
-  # Build output: ai-ecoverse/skills first (they run in this runtime), then
-  # lead with up to 3 Tessl results, then alternate
+  # Build output: ai-ecoverse/skills first (they run in this runtime), then Tessl
   local -a out_names=() out_scores=() out_sources=() out_repos=() out_descs=()
 
   local ec_idx=0
@@ -2234,35 +2092,14 @@ cmd_search() {
     ec_idx=$((ec_idx + 1))
   done
 
-  local ts_idx=0 ch_idx=0
-  # Lead with up to 3 Tessl results
-  while [[ $ts_idx -lt ${#ts_names[@]} && $ts_idx -lt 3 ]]; do
+  local ts_idx=0
+  while [[ $ts_idx -lt ${#ts_names[@]} ]]; do
     out_names+=("${ts_names[$ts_idx]}")
     out_scores+=("${ts_scores[$ts_idx]}")
     out_sources+=("[tessl]")
     out_repos+=("${ts_repos[$ts_idx]}")
     out_descs+=("${ts_descriptions[$ts_idx]}")
     ts_idx=$((ts_idx + 1))
-  done
-
-  # Interleave remaining
-  while [[ $ch_idx -lt ${#ch_names[@]} || $ts_idx -lt ${#ts_names[@]} ]]; do
-    if [[ $ch_idx -lt ${#ch_names[@]} ]]; then
-      out_names+=("${ch_names[$ch_idx]}")
-      out_scores+=("")
-      out_sources+=("[clawhub]")
-      out_repos+=("")
-      out_descs+=("${ch_summaries[$ch_idx]}")
-      ch_idx=$((ch_idx + 1))
-    fi
-    if [[ $ts_idx -lt ${#ts_names[@]} ]]; then
-      out_names+=("${ts_names[$ts_idx]}")
-      out_scores+=("${ts_scores[$ts_idx]}")
-      out_sources+=("[tessl]")
-      out_repos+=("${ts_repos[$ts_idx]}")
-      out_descs+=("${ts_descriptions[$ts_idx]}")
-      ts_idx=$((ts_idx + 1))
-    fi
   done
 
   # Calculate column widths
@@ -2297,7 +2134,6 @@ cmd_search() {
   if [[ ${#ec_names[@]} -gt 0 ]]; then
     echo "  From ecoverse: ${PROGRAM_NAME} ${ECOVERSE_SKILLS_REPO} --skill <name>"
   fi
-  echo "  From ClawHub:  ${PROGRAM_NAME} clawhub:<slug>"
   echo "  From Tessl:    ${PROGRAM_NAME} <owner/repo> --skill <name>"
 }
 
@@ -2718,24 +2554,7 @@ skill_status() {
       fi
       printf '%s\t%s\t%s\t%s\n' "$state" "${sha:0:7}" "${latest:0:7}" "$source"
       ;;
-    clawhub)
-      local owner="" slug="$source" body status tmp
-      if [[ "$source" == */* ]]; then owner="${source%%/*}"; slug="${source##*/}"; fi
-      tmp=$(mktemp)
-      status=$(curl -sS -L -w '%{http_code}' -o "$tmp" -H 'Accept: application/json' \
-        "${CLAWHUB_API}/skills/${slug}${owner:+?ownerHandle=$owner}" 2>/dev/null) || status=000
-      body=$(cat "$tmp")
-      rm -f "$tmp"
-      [[ "$status" =~ ^2 ]] || die "ClawHub lookup failed (HTTP $status) for: $source"
-      if command -v jq >/dev/null 2>&1; then
-        latest=$(printf '%s' "$body" | jq -r '.latestVersion.version // empty' 2>/dev/null) || latest=""
-      else
-        latest=$(printf '%s' "$body" | grep -o '"latestVersion": *{ *"version": *"[^"]*"' | sed 's/.*"version": *"//; s/"$//' || true)
-      fi
-      [[ -n "$latest" ]] || die "ClawHub returned no version for: $source"
-      if [[ "$release" == "$latest" ]]; then state=current; else state=outdated; fi
-      printf '%s\t%s\t%s\t%s\n' "$state" "${release:-?}" "$latest" "clawhub:$source"
-      ;;
+    clawhub) die "$(basename "$1") was installed from ClawHub, which upskill no longer supports; reinstall it from GitHub with --force" ;;
     *) die "Unsupported marker kind '$kind' in $m" ;;
   esac
 }
@@ -2845,7 +2664,8 @@ update_one() {
   sha="$_UPS_M_SHA"
 
   case "$kind" in
-    github|clawhub) ;;
+    github) ;;
+    clawhub) die "$name was installed from ClawHub, which upskill no longer supports; reinstall it from GitHub with --force" ;;
     *) die "$name: unsupported marker kind '$kind'" ;;
   esac
 
@@ -2855,15 +2675,6 @@ update_one() {
       log "$name is up to date ($(marker_label "$dir"))"
       return 10
     fi
-  fi
-
-  [[ "$type" != plugin || "$kind" == github ]] || die "$name: unsupported plugin source kind '$kind'"
-  if [[ "$kind" == clawhub ]]; then
-    local owner="" slug="$source"
-    if [[ "$source" == */* ]]; then owner="${source%%/*}"; slug="${source##*/}"; fi
-    [[ "$slug" == "$name" ]] || die "$name: marker source $source does not match the folder name"
-    install_from_clawhub "$slug" "$dest" "" "$owner"
-    return 0
   fi
 
   [[ "$source" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "$name: unusable source '$source' in $m"
@@ -3029,9 +2840,7 @@ main() {
   local install_all=""
   local global_install=""
   local force=""
-  local source_type="github"  # github | clawhub | tessl
-  local clawhub_slug=""
-  local clawhub_owner=""
+  local source_type="github"  # github | tessl
   local tessl_name=""
   local no_plugin=""
   local -a selected_skills=()
@@ -3057,21 +2866,8 @@ main() {
       --no-plugin) no_plugin=1; shift ;;
       -*) die "Unknown option: $1" ;;
       *)
-        if [[ "$1" == https://clawhub.ai/* ]]; then
-          # ClawHub full URL: https://clawhub.ai/<user>/<slug>
-          source_type="clawhub"
-          clawhub_slug="${1##*/}"
-          local ch_path="${1#https://clawhub.ai/}"
-          if [[ "$ch_path" == */* ]]; then clawhub_owner="${ch_path%%/*}"; fi
-          repo="$1"
-        elif [[ "$1" == clawhub:* ]]; then
-          # ClawHub shorthand: clawhub:<slug> or clawhub:<user>/<slug>
-          source_type="clawhub"
-          local ch_ref="${1#clawhub:}"
-          # Use the last path segment as the slug
-          clawhub_slug="${ch_ref##*/}"
-          if [[ "$ch_ref" == */* ]]; then clawhub_owner="${ch_ref%%/*}"; fi
-          repo="$1"
+        if [[ "$1" == https://clawhub.ai/* || "$1" == clawhub:* ]]; then
+          die "ClawHub is no longer supported. Install skills from GitHub (owner/repo) or Tessl (tessl:<name>); find them with: ${PROGRAM_NAME} search <query>"
         elif [[ "$1" == tessl:* ]]; then
           # Tessl shorthand: tessl:<name>
           source_type="tessl"
@@ -3126,22 +2922,6 @@ main() {
   local user_dest="$dest_path"
   if [[ -z "$dest_path" ]] && in_slicc_runtime; then
     dest_path="$HOME/.pi/agent/skills"
-  fi
-
-  # --- ClawHub install path ---
-  if [[ "$source_type" == "clawhub" ]]; then
-    local ch_dest_dir
-    if [[ -n "$dest_path" ]]; then
-      ch_dest_dir="$dest_path"
-    elif [[ -n "$global_install" ]]; then
-      ch_dest_dir="$HOME/.agents/skills"
-    else
-      ch_dest_dir=".agents/skills"
-    fi
-    mkdir -p "$ch_dest_dir"
-    install_from_clawhub "$clawhub_slug" "$ch_dest_dir" "$force" "$clawhub_owner"
-    log "Done."
-    return 0
   fi
 
   # --- Tessl install path ---

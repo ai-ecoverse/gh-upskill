@@ -256,53 +256,23 @@ if "$ROOT_DIR/upskill" read 2>/dev/null; then
 fi
 echo "  Correctly rejected missing name"
 
-# --- Test 21: ClawHub and Tessl source detection ---
-echo "Test 21: ClawHub and Tessl source detection ..."
+# --- Test 21: Tessl source in help, ClawHub gone ---
+echo "Test 21: Tessl source detection ..."
 help_out=$("$ROOT_DIR/upskill" --help 2>&1)
-echo "$help_out" | grep -q "clawhub:" || { echo "FAIL: help does not mention clawhub: source"; exit 1; }
 echo "$help_out" | grep -q "tessl:" || { echo "FAIL: help does not mention tessl: source"; exit 1; }
-echo "$help_out" | grep -q "clawhub.ai" || { echo "FAIL: help does not mention clawhub.ai URL"; exit 1; }
 echo "$help_out" | grep -q "Install sources:" || { echo "FAIL: help missing Install sources section"; exit 1; }
-echo "  Help text includes ClawHub and Tessl sources"
+if echo "$help_out" | grep -qi "clawhub"; then echo "FAIL: help still mentions ClawHub"; exit 1; fi
+echo "  Help text includes Tessl and no ClawHub"
 
-# --- Test 22: clawhub: shorthand routing ---
-echo "Test 22: clawhub: shorthand detection ..."
-ch_out=$("$ROOT_DIR/upskill" clawhub:nonexistent-test-slug-xyz 2>&1 || true)
-if echo "$ch_out" | grep -q "Downloading from ClawHub: nonexistent-test-slug-xyz"; then
-  echo "  Correctly routed clawhub: shorthand to ClawHub install path"
-elif echo "$ch_out" | grep -q "ClawHub download failed"; then
-  echo "  Correctly routed clawhub: shorthand (download failed as expected for bad slug)"
-else
-  echo "FAIL: clawhub: shorthand was not routed to ClawHub install path"
-  echo "Output: $ch_out"
-  exit 1
-fi
-
-# --- Test 23: clawhub:user/slug extraction ---
-echo "Test 23: clawhub:user/slug detection ..."
-ch2_out=$("$ROOT_DIR/upskill" clawhub:someuser/my-skill 2>&1 || true)
-if echo "$ch2_out" | grep -q "Downloading from ClawHub: my-skill"; then
-  echo "  Correctly extracted slug from clawhub:user/slug"
-elif echo "$ch2_out" | grep -q "ClawHub download failed"; then
-  echo "  Correctly routed clawhub:user/slug (download failed as expected)"
-else
-  echo "FAIL: clawhub:user/slug was not parsed correctly"
-  echo "Output: $ch2_out"
-  exit 1
-fi
-
-# --- Test 24: ClawHub full URL detection ---
-echo "Test 24: ClawHub URL detection ..."
-ch_url_out=$("$ROOT_DIR/upskill" https://clawhub.ai/someuser/my-url-skill 2>&1 || true)
-if echo "$ch_url_out" | grep -q "Downloading from ClawHub: my-url-skill"; then
-  echo "  Correctly extracted slug from ClawHub URL"
-elif echo "$ch_url_out" | grep -q "ClawHub download failed"; then
-  echo "  Correctly routed ClawHub URL (download failed as expected)"
-else
-  echo "FAIL: ClawHub URL was not parsed correctly"
-  echo "Output: $ch_url_out"
-  exit 1
-fi
+# --- Test 22: ClawHub sources are refused ---
+echo "Test 22: ClawHub sources are refused ..."
+for ch_src in clawhub:some-slug clawhub:someuser/my-skill https://clawhub.ai/someuser/my-url-skill; do
+  if ch_out=$("$ROOT_DIR/upskill" "$ch_src" 2>&1); then
+    echo "FAIL: $ch_src should fail"; exit 1
+  fi
+  echo "$ch_out" | grep -q "ClawHub is no longer supported" || { echo "FAIL: $ch_src: $ch_out"; exit 1; }
+done
+echo "  ClawHub sources refused with a clear message"
 
 # --- Test 25: tessl: shorthand detection ---
 echo "Test 25: tessl: shorthand detection ..."
@@ -326,7 +296,7 @@ if command -v jq >/dev/null 2>&1; then
     echo "$search_out" | grep -q "SOURCE" || { echo "FAIL: search SOURCE column missing"; exit 1; }
     echo "$search_out" | grep -q "To install:" || { echo "FAIL: search install hint missing"; exit 1; }
     echo "  upskill search works"
-  elif echo "$search_out" | grep -Eqi 'registry unavailable|service unavailable|temporarily unavailable|rate limit|timed out|timeout|failed to .*ClawHub|failed to .*Tessl|unable to .*ClawHub|unable to .*Tessl|warning:.*ClawHub|warning:.*Tessl|Both registries failed'; then
+  elif echo "$search_out" | grep -Eqi 'registry unavailable|service unavailable|temporarily unavailable|rate limit|timed out|timeout|failed to .*Tessl|unable to .*Tessl|warning:.*Tessl|All sources failed'; then
     echo "  SKIP: search registries unavailable; skipping strict search result assertions"
   else
     echo "FAIL: unexpected search output"
