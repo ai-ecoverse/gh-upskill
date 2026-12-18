@@ -4,6 +4,8 @@ IFS=$'\n\t'
 
 PROGRAM_NAME="upskill"
 VERSION="0.4.0"
+ECOVERSE_SKILLS_REPO="ai-ecoverse/skills"
+ECOVERSE_SEARCH_LIMIT=10
 
 usage() {
   cat <<USAGE
@@ -30,7 +32,8 @@ Subcommands:
   read <name>                   Print the SKILL.md content of a locally installed skill
   outdated                      List installed skills and plugins whose source has newer commits for their path
   update <name>... | --all      Update installed skills and plugins in place from the source in their .upskill marker
-  search <query>                Search ClawHub and Tessl skill registries
+  search <query>                Search ClawHub and Tessl skill registries; in SLICC or
+                                with a jsh runtime, ai-ecoverse/skills first
 
 Install sources:
   owner/repo[@branch]           GitHub repository (default)
@@ -1992,6 +1995,59 @@ resolve_tessl_ref() {
   log "Resolved Tessl skill '$name' → $_TESSL_OWNER_REPO (path: ${_TESSL_PATH:-<root>})"
 }
 
+in_slicc_runtime() {
+  # True inside seven / SLICC: the page loopback is set, or uname reports the
+  # Emscripten / wasm32 kernel.
+  [[ -n "${SLICC_PAGE_LOOPBACK:-}" ]] || [[ "$(uname -sm 2>/dev/null)" =~ (Emscripten|wasm32) ]]
+}
+
+prefers_ecoverse_skills() {
+  # True where skills from ai-ecoverse/skills are most likely to run: inside
+  # SLICC, or on a host with a jsh runtime (slicc-jsh) to run their .jsh scripts.
+  in_slicc_runtime || command -v jsh >/dev/null 2>&1
+}
+
+search_ecoverse() {
+  # Search the skills in $ECOVERSE_SKILLS_REPO for a query.
+  # $1: query, $2: work dir. Prints "name<TAB>description" lines, best match
+  # first. Fails when the repository cannot be read.
+  local query="$1" work="$2" root
+  QUIET=1
+  _UPS_TMPDIR="$work"
+  fetch_github_source "$ECOVERSE_SKILLS_REPO" "" skills "$work/fetch" >/dev/null
+  root="$_UPS_SRC_ROOT/skills"
+  [[ -d "$root" ]] || return 1
+  discover_skill_files "$root" | UPS_QUERY="$query" awk -F '|' -v limit="$ECOVERSE_SEARCH_LIMIT" '
+BEGIN {
+  q = tolower(ENVIRON["UPS_QUERY"])
+  gsub(/^[[:space:]]+|[[:space:]]+$/, "", q)
+  n = split(q, raw, /[^[:alnum:]]+/)
+  for (i = 1; i <= n; i++) if (length(raw[i]) >= 2) terms[++nt] = raw[i]
+  need = nt > 1 ? int((nt + 1) / 2) : 1
+}
+nt > 0 {
+  name = $1; desc = $0
+  sub(/^[^|]*[|][^|]*[|]/, "", desc)
+  ln = tolower(name); hay = ln " " tolower(desc)
+  hit = 0; score = 0
+  for (i = 1; i <= nt; i++) {
+    if (index(ln, terms[i])) { hit++; score += 3 }
+    else if (index(hay, terms[i])) { hit++; score += 1 }
+  }
+  if (ln == q) score += 10
+  else if (index(hay, q)) score += 2
+  if (hit < need) next
+  gsub(/\t/, " ", desc)
+  # Rank by terms matched, then score, then name (insertion sort)
+  key = sprintf("%04d%04d", hit, score)
+  for (j = ++m; j > 1 && (keys[j - 1] < key || (keys[j - 1] == key && names[j - 1] > name)); j--) {
+    keys[j] = keys[j - 1]; names[j] = names[j - 1]; descs[j] = descs[j - 1]
+  }
+  keys[j] = key; names[j] = name; descs[j] = desc
+}
+END { for (j = 1; j <= m && j <= limit; j++) printf "%s\t%s\n", names[j], descs[j] }'
+}
+
 cmd_search() {
   local query="${1:-}"
   if [[ -z "$query" ]]; then
@@ -2006,6 +2062,22 @@ cmd_search() {
 
   local clawhub_url="https://wry-manatee-359.convex.site/api/v1/search?q=${encoded_query}"
   local tessl_url="https://api.tessl.io/experimental/search?q=${encoded_query}&contentType=skills&page%5Bsize%5D=20"
+
+  # In SLICC or with a jsh runtime, also search ai-ecoverse/skills, whose
+  # skills are written for that runtime, in parallel with the registries.
+  local ecoverse="" ecoverse_work="" ecoverse_tmp="" ecoverse_status="" ecoverse_pid=""
+  if prefers_ecoverse_skills; then
+    ecoverse=1
+    ecoverse_work=$(mktemp -d)
+    ecoverse_tmp=$(mktemp)
+    ecoverse_status=$(mktemp)
+    (
+      if (search_ecoverse "$query" "$ecoverse_work") >"$ecoverse_tmp" 2>/dev/null; then
+        printf 'ok' >"$ecoverse_status"
+      fi
+    ) &
+    ecoverse_pid=$!
+  fi
 
   # Query both registries in parallel
   local clawhub_tmp tessl_tmp
@@ -2038,6 +2110,7 @@ cmd_search() {
 
   wait "$clawhub_pid" 2>/dev/null || true
   wait "$tessl_pid" 2>/dev/null || true
+  [[ -z "$ecoverse_pid" ]] || wait "$ecoverse_pid" 2>/dev/null || true
 
   local clawhub_status tessl_status
   clawhub_status=$(cat "$clawhub_status_tmp")
@@ -2102,12 +2175,36 @@ cmd_search() {
 
   rm -f "$clawhub_tmp" "$tessl_tmp"
 
-  # If both failed, error out
-  if [[ -z "$clawhub_ok" && -z "$tessl_ok" ]]; then
+  # Parse ai-ecoverse/skills results
+  local -a ec_names=() ec_descriptions=()
+  local ecoverse_ok="" ecoverse_warn=""
+  if [[ -n "$ecoverse" ]]; then
+    if [[ "$(cat "$ecoverse_status")" != ok ]]; then
+      ecoverse_warn="${ECOVERSE_SKILLS_REPO} unavailable"
+    else
+      ecoverse_ok=1
+      local ec_name ec_desc
+      while IFS=$'\t' read -r ec_name ec_desc; do
+        [[ -n "$ec_name" ]] || continue
+        ec_names+=("$ec_name")
+        ec_descriptions+=("$ec_desc")
+      done <"$ecoverse_tmp"
+    fi
+    rm -rf "$ecoverse_work" "$ecoverse_tmp" "$ecoverse_status"
+  fi
+
+  # If every source failed, error out
+  if [[ -z "$clawhub_ok" && -z "$tessl_ok" && -z "$ecoverse_ok" ]]; then
+    if [[ -n "$ecoverse" ]]; then
+      die "All sources failed. ${ecoverse_warn}. ${clawhub_warn}. ${tessl_warn}."
+    fi
     die "Both registries failed. ${clawhub_warn}. ${tessl_warn}."
   fi
 
   # Show warnings for partial failures
+  if [[ -n "$ecoverse_warn" ]]; then
+    printf 'Warning: %s\n' "$ecoverse_warn" >&2
+  fi
   if [[ -n "$clawhub_warn" ]]; then
     printf 'Warning: %s\n' "$clawhub_warn" >&2
   fi
@@ -2115,7 +2212,7 @@ cmd_search() {
     printf 'Warning: %s\n' "$tessl_warn" >&2
   fi
 
-  local total=$(( ${#ch_names[@]} + ${#ts_names[@]} ))
+  local total=$(( ${#ec_names[@]} + ${#ch_names[@]} + ${#ts_names[@]} ))
   printf 'Search results for "%s" (%d results):\n\n' "$query" "$total"
 
   if [[ "$total" -eq 0 ]]; then
@@ -2123,8 +2220,19 @@ cmd_search() {
     return 0
   fi
 
-  # Build interleaved output: lead with up to 3 Tessl results, then alternate
+  # Build output: ai-ecoverse/skills first (they run in this runtime), then
+  # lead with up to 3 Tessl results, then alternate
   local -a out_names=() out_scores=() out_sources=() out_repos=() out_descs=()
+
+  local ec_idx=0
+  while [[ $ec_idx -lt ${#ec_names[@]} ]]; do
+    out_names+=("${ec_names[$ec_idx]}")
+    out_scores+=("")
+    out_sources+=("[ecoverse]")
+    out_repos+=("$ECOVERSE_SKILLS_REPO")
+    out_descs+=("${ec_descriptions[$ec_idx]}")
+    ec_idx=$((ec_idx + 1))
+  done
 
   local ts_idx=0 ch_idx=0
   # Lead with up to 3 Tessl results
@@ -2186,6 +2294,9 @@ cmd_search() {
 
   echo ""
   echo "To install:"
+  if [[ ${#ec_names[@]} -gt 0 ]]; then
+    echo "  From ecoverse: ${PROGRAM_NAME} ${ECOVERSE_SKILLS_REPO} --skill <name>"
+  fi
   echo "  From ClawHub:  ${PROGRAM_NAME} clawhub:<slug>"
   echo "  From Tessl:    ${PROGRAM_NAME} <owner/repo> --skill <name>"
 }
@@ -3013,7 +3124,7 @@ main() {
   require_cmd curl
 
   local user_dest="$dest_path"
-  if [[ -z "$dest_path" ]] && { [[ -n "${SLICC_PAGE_LOOPBACK:-}" ]] || [[ "$(uname -sm 2>/dev/null)" =~ (Emscripten|wasm32) ]]; }; then
+  if [[ -z "$dest_path" ]] && in_slicc_runtime; then
     dest_path="$HOME/.pi/agent/skills"
   fi
 

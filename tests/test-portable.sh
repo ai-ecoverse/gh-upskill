@@ -75,6 +75,7 @@ case "${API_SCENARIO:-}:$url" in
   *:*/git/trees/*) cat "$FIXTURES/tree.json" > "$output" ;;
   *:https://raw.githubusercontent.com/test/repo/commit-sha/other/SKILL.md) printf '%s\n' '---' 'name: other' '---' > "$output" ;;
   *:https://raw.githubusercontent.com/test/repo/commit-sha/*SKILL.md) cat "$FIXTURES/SKILL.md" > "$output" ;;
+  *:https://raw.githubusercontent.com/ai-ecoverse/skills/commit-sha/skills/demo/SKILL.md) cat "$FIXTURES/SKILL.md" > "$output" ;;
   *:https://raw.githubusercontent.com/test/repo/commit-sha/*data.bin) printf '\000\001\377' > "$output" ;;
   *:https://raw.githubusercontent.com/test/repo/commit-sha/*run.sh) printf '#!/usr/bin/env bash\necho portable\n' > "$output" ;;
   *:https://raw.githubusercontent.com/test/repo/commit-sha/*.hidden) printf 'hidden\n' > "$output" ;;
@@ -135,6 +136,24 @@ grep -q 'Unsafe path' "$TMP/unsafe.log"
 if "$ROOT_DIR/upskill" test/repo@main --path ../escape --all >/dev/null 2>&1; then exit 1; fi
 if "$ROOT_DIR/upskill" test/repo@main --path missing/demo --all > "$TMP/missing.log" 2>&1; then exit 1; fi
 grep -q 'skills/demo' "$TMP/missing.log"
+# search: ai-ecoverse/skills only in SLICC or with a jsh runtime, and listed first
+: > "$FIXTURES/requests"
+if "$ROOT_DIR/upskill" search portable > "$TMP/search-plain.log" 2>&1; then echo 'FAIL: search without SLICC should not find ecoverse'; exit 1; fi
+if grep -q 'ai-ecoverse/skills' "$FIXTURES/requests"; then echo 'FAIL: ecoverse searched outside SLICC'; exit 1; fi
+grep -q 'Both registries failed' "$TMP/search-plain.log"
+SLICC_PAGE_LOOPBACK=1 "$ROOT_DIR/upskill" search "portable fixture" > "$TMP/search-slicc.log" 2>&1
+grep -Eq '^  demo +\[ecoverse\] +ai-ecoverse/skills$' "$TMP/search-slicc.log"
+grep -q 'upskill ai-ecoverse/skills --skill <name>' "$TMP/search-slicc.log"
+if grep -q '/other/SKILL.md' "$FIXTURES/requests"; then echo 'FAIL: ecoverse search fetched outside skills/'; exit 1; fi
+SLICC_PAGE_LOOPBACK=1 "$ROOT_DIR/upskill" search nomatch > "$TMP/search-none.log" 2>&1
+grep -q 'No results found' "$TMP/search-none.log"
+printf '#!/usr/bin/env bash\n' > "$TMP/bin/jsh"
+chmod +x "$TMP/bin/jsh"
+"$ROOT_DIR/upskill" search demo > "$TMP/search-jsh.log" 2>&1
+grep -q '\[ecoverse\]' "$TMP/search-jsh.log"
+if API_SCENARIO=denied "$ROOT_DIR/upskill" search demo > "$TMP/search-down.log" 2>&1; then echo 'FAIL: search with every source down should fail'; exit 1; fi
+grep -q 'All sources failed' "$TMP/search-down.log"
+rm "$TMP/bin/jsh"
 export PNPM_HOME="$TMP/pnpm"
 export PATH="$PATH:$PNPM_HOME/bin"
 mkdir -p "$TMP/desktop" "$TMP/desktop-bin"
