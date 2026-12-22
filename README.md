@@ -84,6 +84,16 @@ upskill search "pdf converter"      # Search for skills
 
 Without `--dest`, these look in the usual skill folders (`.agents/skills`, `.claude/skills`, `.pi/skills`, `~/.agents/skills`, `~/.claude/skills` and similar) and in `~/.agents/plugins`. With `--dest`, they look only in that folder.
 
+### After an install
+
+Some skills need setup before they work: a command to install, a sign-in, a folder to choose. `upskill` copies files and runs nothing from them, so an install or update ends by naming the `SKILL.md` to read next, for the agent that ran it to read and offer the setup:
+
+```
+Next: read /usr/share/skills/llm-wiki/SKILL.md before you report this as done. If the skill needs setup, offer it to the user now.
+```
+
+For more than three skills it prints a general reminder instead. `-q` leaves it out.
+
 ### Updating skills
 
 Every install writes a `.upskill` marker into the skill or plugin folder, recording the source, path, the commit the files came from (never a branch name) and the files it wrote. The format is the one SLICC 6's built-in upskill wrote, so markers work in both directions. A ref is recorded only when you pass `--branch` or `owner/repo@ref`; updates then follow it, otherwise the default branch.
@@ -110,6 +120,7 @@ Updating skill in place: slack
   removed scripts/slack-support.jsh (dropped upstream)
 Updated skill: slack (c97fec8)
 Updated 1, up to date 0, failed 0.
+Next: read /usr/share/skills/slack/SKILL.md before you report this as done. If the skill needs setup, offer it to the user now.
 ```
 
 ### Install sources

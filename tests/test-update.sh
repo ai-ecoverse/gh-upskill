@@ -412,6 +412,34 @@ t_clawhub_marker() {
   test -f D/demo/SKILL.md || fail "ClawHub skill removed"
 }
 
+t_next_step() {
+  local one="Next: read S P A C E/slack/SKILL.md before you report this as done. If the skill needs setup, offer it to the user now."
+  run test/repo --skill slack --dest "S P A C E/" > log 2>&1
+  [[ "$(tail -1 log)" == "$one" ]] || fail "last line of an install: $(tail -1 log)"
+  run update slack --dest "S P A C E" > log 2>&1
+  ! grep -q '^Next:' log || fail "nothing was updated, but: $(tail -1 log)"
+  set_head "$C2"
+  run update slack --dest "S P A C E" > log 2>&1
+  [[ "$(tail -1 log)" == "$one" ]] || fail "last line of an update: $(tail -1 log)"
+
+  run test/repo --all --dest two > log 2>&1
+  [[ "$(tail -3 log | head -1)" == "Next: read these before "* ]] || fail "two skills: $(tail -3 log)"
+  [[ "$(tail -2 log | sort | tr '\n' '|')" == "  two/other/SKILL.md|  two/slack/SKILL.md|" ]] || fail "both are named: $(tail -2 log)"
+
+  local name
+  for name in a b; do
+    mkdir -p "$FIX/commits/$C2/skills/$name"
+    skill_md "$name" "$name skill" body > "$FIX/commits/$C2/skills/$name/SKILL.md"
+  done
+  run test/repo --all --dest many > log 2>&1
+  rm -r "$FIX/commits/$C2/skills/a" "$FIX/commits/$C2/skills/b"
+  [[ "$(tail -1 log)" == "Next: some of these skills may need setup. "* ]] || fail "many skills: $(tail -1 log)"
+  ! grep -q 'many/.*SKILL.md$' log || fail "many skills are not listed"
+
+  run test/repo --skill slack --dest quiet -q > log 2>&1
+  [[ ! -s log ]] || fail "quiet: $(cat log)"
+}
+
 check "marker written with the resolved sha" t_marker_resolved_sha
 check "marker records ref with --branch" t_marker_ref_with_branch
 check "marker sha from ZIP archive (no jq)" t_marker_zip_path_without_jq
@@ -427,6 +455,7 @@ check "update keeps the skill folder's modes" t_update_keeps_folder_modes
 check "install takes the destination's modes" t_install_takes_destination_modes
 check "update argument errors" t_update_errors
 check "ClawHub marker: listed, not updatable" t_clawhub_marker
+check "install and update end with the SKILL.md to read" t_next_step
 
 echo ""
 echo "$PASSED passed, ${#FAILED[@]} failed"
