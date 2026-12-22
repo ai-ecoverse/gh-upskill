@@ -865,6 +865,26 @@ list_skills() {
   echo "  $PROGRAM_NAME $repo --all"
 }
 
+NEXT_MAX=3
+
+log_next() {
+  # $@: skill folders just installed or updated. Tells the agent that ran this
+  # what to do next: only a skill's SKILL.md says whether it still needs setup.
+  local dir
+  local -a files=()
+  for dir in "$@"; do
+    if [[ -f "$dir/SKILL.md" ]]; then files+=("$dir/SKILL.md"); fi
+  done
+  if [[ ${#files[@]} -eq 1 ]]; then
+    log "Next: read ${files[0]} before you report this as done. If the skill needs setup, offer it to the user now."
+  elif [[ ${#files[@]} -gt "$NEXT_MAX" ]]; then
+    log "Next: some of these skills may need setup. Read a skill's SKILL.md before its first use, and offer the user its setup."
+  elif [[ ${#files[@]} -gt 0 ]]; then
+    log "Next: read these before you report this as done. If a skill needs setup, offer it to the user now."
+    for dir in "${files[@]}"; do log "  $dir"; done
+  fi
+}
+
 copy_skill() {
   # $1: skill file path, $2: destination skills dir, $3: force flag (optional)
   # $4: progress prefix (optional, e.g. "[1/5] ")
@@ -2778,6 +2798,7 @@ cmd_update() {
   fi
 
   local updated=0 current=0 idx=0 rc
+  local -a updated_dirs=()
   for dir in "${targets[@]}"; do
     idx=$((idx + 1))
     set +e
@@ -2785,13 +2806,16 @@ cmd_update() {
     rc=$?
     set -e
     case "$rc" in
-      0) updated=$((updated + 1)) ;;
+      0)
+        updated=$((updated + 1))
+        updated_dirs+=("$dir") ;;
       10) current=$((current + 1)) ;;
       *) failed=$((failed + 1)) ;;
     esac
   done
 
   log "Updated $updated, up to date $current, failed $failed."
+  log_next ${updated_dirs[@]+"${updated_dirs[@]}"}
   [[ "$failed" -eq 0 ]]
 }
 
@@ -3220,6 +3244,12 @@ main() {
   fi
 
   log "Done."
+  local sname
+  local -a installed_dirs=()
+  for sname in ${installed_skill_names[@]+"${installed_skill_names[@]}"}; do
+    installed_dirs+=("${dest_skills_dir%/}/$sname")
+  done
+  log_next ${installed_dirs[@]+"${installed_dirs[@]}"}
 }
 
 main "$@"
