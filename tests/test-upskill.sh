@@ -9,6 +9,7 @@ require_cmd() { command -v "$1" >/dev/null 2>&1; }
 bash "$ROOT_DIR/tests/test-portable.sh"
 bash "$ROOT_DIR/tests/test-frontmatter.sh"
 bash "$ROOT_DIR/tests/test-update.sh"
+bash "$ROOT_DIR/tests/test-no-awk.sh"
 bash "$ROOT_DIR/tests/test-plugin.sh"
 bash "$ROOT_DIR/tests/test-transport.sh"
 
