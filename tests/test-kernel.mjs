@@ -101,6 +101,8 @@ try {
     jq -e --arg aa "$aa" '.kind == "github" and .type == "plugin" and .plugin == "adobe-analytics" and .path == "plugins/adobe-analytics" and .sha == $aa and (.files | index(".mcp.json"))' "$P/adobe-analytics/.upskill"
   `);
   assert.equal(installs['api.github.com'] ?? 0, 0, 'installs with tar and gzip use no GitHub API request');
+  await kernel.writeFile('/home/test-no-awk.sh', await readFile(path.join(root, 'tests/test-no-awk.sh')));
+  await sh('no awk', 'UPSKILL="$(command -v upskill)" bash /home/test-no-awk.sh');
   await sh('updates', `
     S=/home/system-skills
     old=1fd7a319946c495c6ed95c79a43143fabf0fe0e4

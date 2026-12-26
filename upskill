@@ -528,10 +528,14 @@ marker_get() {
 }
 
 marker_load() {
-  local dump line key value seen=" " has_kind="" has_source=""
+  local dump line key value seen=" " has_kind="" has_source="" rc
   _UPS_M_KIND="" _UPS_M_SOURCE="" _UPS_M_TYPE="" _UPS_M_REF="" _UPS_M_PATH="" _UPS_M_SHA="" _UPS_M_RELEASE="" _UPS_M_INSTALLED="" _UPS_M_VALID=""
   _UPS_M_FILES=()
-  dump=$(marker_dump "$1") || return 1
+  dump=$(marker_dump "$1") || {
+    rc=$?
+    [[ $rc -lt 126 ]] || die "Could not read $1: awk failed with status $rc"
+    return 1
+  }
   while IFS= read -r line; do
     key="${line%%$'\t'*}"
     value="${line#*$'\t'}"
@@ -1397,8 +1401,9 @@ parse_dest_arg() {
 list_local_skills() {
   # Scan local skill directories and display a table of discovered skills.
   parse_dest_arg "" "$@"
+  require_cmd awk
   local -a skill_dirs=()
-  local entry
+  local entry origin
   while IFS= read -r entry; do skill_dirs+=("$entry"); done < <(skill_dir_entries "$_UPS_ARG_DEST")
 
   local -a names=()
@@ -1435,7 +1440,8 @@ list_local_skills() {
 
       names+=("${name:-$skill_name}")
       sources+=("$source_label")
-      origins+=("$(marker_label "$skill_dir")")
+      origin=$(marker_label "$skill_dir") || exit 1
+      origins+=("$origin")
       paths+=("$display_path")
       total=$((total + 1))
     done < <(find "$dir" -type f -name 'SKILL.md' -print0 2>/dev/null)
@@ -1451,7 +1457,8 @@ list_local_skills() {
       is_plugin_dir "$d" || continue
       p_names+=("$(basename "$d")")
       p_sources+=("${entry#*|}")
-      p_origins+=("$(marker_label "$d")")
+      origin=$(marker_label "$d") || exit 1
+      p_origins+=("$origin")
       p_paths+=("$(display_dir "$d")")
       p_total=$((p_total + 1))
     done
@@ -1745,6 +1752,7 @@ cmd_info() {
   if [[ -z "$name" ]]; then
     die "Usage: ${PROGRAM_NAME} info <name> [--dest <path>]"
   fi
+  require_cmd awk
 
   local skill_path source_label
   if [[ -n "$_UPS_ARG_DEST" ]]; then
@@ -2622,10 +2630,13 @@ cmd_outdated() {
   parse_dest_arg "" "$@"
   [[ ${#_UPS_ARGS[@]} -eq 0 ]] || die "Usage: ${PROGRAM_NAME} outdated [--dest <path>]"
   require_cmd curl
+  require_cmd awk
 
   local -a rows=()
-  local tracked=0 failed=0 dir line
+  local tracked=0 failed=0 dirs dir line
+  dirs=$(marked_skill_dirs "$_UPS_ARG_DEST") || exit 1
   while IFS= read -r dir; do
+    [[ -n "$dir" ]] || continue
     tracked=$((tracked + 1))
     if line=$(skill_status "$dir"); then
       if [[ "$line" == outdated* ]]; then
@@ -2635,7 +2646,7 @@ cmd_outdated() {
       failed=$((failed + 1))
       printf 'Warning: could not check %s\n' "$(display_dir "$dir")" >&2
     fi
-  done < <(marked_skill_dirs "$_UPS_ARG_DEST")
+  done <<<"$dirs"
 
   if [[ "$tracked" -eq 0 ]]; then
     echo "No installed skills with a $MARKER_FILE marker found."
@@ -2768,9 +2779,10 @@ cmd_update() {
   _UPS_TMPDIR=$(mktemp -d)
 
   local -a targets=()
-  local failed=0 dir name entry found
+  local failed=0 dirs dir name entry found
   if [[ -n "$all" ]]; then
-    while IFS= read -r dir; do targets+=("$dir"); done < <(marked_skill_dirs "$_UPS_ARG_DEST")
+    dirs=$(marked_skill_dirs "$_UPS_ARG_DEST") || exit 1
+    while IFS= read -r dir; do [[ -z "$dir" ]] || targets+=("$dir"); done <<<"$dirs"
     if [[ ${#targets[@]} -eq 0 ]]; then
       echo "No installed skills with a $MARKER_FILE marker found."
       return 0
