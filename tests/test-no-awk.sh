@@ -21,15 +21,10 @@ printf '200'
 CURL
 cat > "$TMP/broken-awk/awk" <<'AWK'
 #!/usr/bin/env bash
-if [[ "${!#}" == */.upskill ]]; then
-  [[ "$AWK_FAILURE" != 137 ]] || kill -KILL $$
-  exit "$AWK_FAILURE"
-fi
-exec "$REAL_AWK" "$@"
+[[ "$AWK_FAILURE" != 137 ]] || kill -KILL $$
+exit "$AWK_FAILURE"
 AWK
 chmod +x "$TMP/no-awk/curl" "$TMP/broken-awk/awk"
-REAL_AWK="$TMP/awk/awk"
-export REAL_AWK
 unset GITHUB_TOKEN GH_TOKEN SLICC_PAGE_LOOPBACK
 
 skill() {
